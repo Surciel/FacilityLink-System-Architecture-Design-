@@ -1150,7 +1150,7 @@ export function UserRequestPage() {
                                         >
                                           {invItem.remaining_stock <= 0
                                             ? "Out of stock"
-                                            : `${invItem.remaining_stock} left`}
+                                            : "Available"}
                                         </span>
                                       </button>
                                     ))}
@@ -1272,7 +1272,7 @@ export function UserRequestPage() {
                                         >
                                           {invItem.remaining_stock <= 0
                                             ? "Out of stock"
-                                            : `${invItem.remaining_stock} left`}
+                                            : "Available"}
                                         </span>
                                       </button>
                                     ))}

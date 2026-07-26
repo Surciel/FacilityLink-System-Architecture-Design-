@@ -259,8 +259,11 @@ export function AnalyticsPage() {
   const defaultMonthOption = `${currentMonth} 1 - ${currentMonth} ${currentLastDay.getDate()}, ${currentYearStr}`;
   const [ssmiMonthOption, setSsmiMonthOption] =
     useState<string>(defaultMonthOption);
+  const [ssmiFilter, setSsmiFilter] = useState<"normal" | "in-demand">(
+    "normal",
+  );
 
-  const [risReportFacility, setRisReportFacility] = useState<"JMS" | "GYM">(
+  const [risReportFacility, setRisReportFacility] = useState<"JMS" | "GYM" | "ALL">(
     "JMS",
   );
   const [risMonthOption, setRisMonthOption] =
@@ -1507,7 +1510,22 @@ export function AnalyticsPage() {
         const year = parseInt(yearStr);
         const lastDay = new Date(year, monthIndex + 1, 0);
 
-        const bodyData = historyItems.map((item) => {
+        const visibleItems =
+          ssmiFilter === "in-demand"
+            ? historyItems.filter(
+                (item) => Number(item.total_qty_issued || 0) > 0,
+              )
+            : historyItems;
+
+        if (ssmiFilter === "in-demand" && visibleItems.length === 0) {
+          toast.error(
+            `No in-demand items found for ${ssmiMonthOption}. Please select a different month or switch to Normal.`,
+          );
+          setGenerating(null);
+          return;
+        }
+
+        const bodyData = visibleItems.map((item) => {
           const w1 = item.week1 || 0,
             w2 = item.week2 || 0,
             w3 = item.week3 || 0,
@@ -1733,7 +1751,13 @@ export function AnalyticsPage() {
   const generateRISWeeklyPDF = async () => {
     setGenerating("Weekly");
     try {
-      const prefix = risReportFacility === "JMS" ? "JMS" : "GYM-S";
+      const prefixes =
+        risReportFacility === "ALL"
+          ? ["JMS", "GYM-S"]
+          : risReportFacility === "JMS"
+          ? ["JMS"]
+          : ["GYM-S"];
+      const filenameFacility = risReportFacility === "ALL" ? "COMBINED" : risReportFacility;
       const parts = risMonthOption.split(" ");
       const monthName = parts[0];
       const yearStr = parts[parts.length - 1];
@@ -1748,38 +1772,61 @@ export function AnalyticsPage() {
       const [startDay, endDay] = weekRanges[risWeekOption] || [1, 8];
 
       let historyData: any[] = [];
-      const { data: historicalData } = await supabase
-        .from("inventory_history")
-        .select("item_no, item_description, week1, week2, week3, week4")
-        .ilike("item_no", `${prefix}%`)
-        .eq("period_label", risMonthOption);
-
-      if (historicalData && historicalData.length > 0) {
-        historyData = historicalData;
+      let historicalData: any[] | null = null;
+      // Build inventory_history query based on selected facility prefixes
+      if (prefixes.length === 1) {
+        const { data } = await supabase
+          .from("inventory_history")
+          .select("item_no, item_description, week1, week2, week3, week4")
+          .ilike("item_no", `${prefixes[0]}%`)
+          .eq("period_label", risMonthOption);
+        historicalData = data || null;
       } else {
-        const isCurrentMonth =
-          monthName === currentMonth && year === new Date().getFullYear();
-        if (isCurrentMonth) {
-          const firstDay = new Date(year, monthIndex, startDay);
-          const lastDay = new Date(year, monthIndex, endDay);
-          const { data: requestsData } = await supabase
-            .from("requests")
-            .select("item_no, quantity_requested, inventory(description)")
-            .gte("created_at", firstDay.toISOString())
-            .lte("created_at", lastDay.toISOString());
-          if (requestsData && requestsData.length > 0) {
-            historyData = requestsData.map((req: any) => ({
-              item_no: req.item_no || "",
-              description: req.inventory?.description || "",
-              [`week${risWeekOption.replace("week", "")}`]:
-                req.quantity_requested || 0,
-            }));
-          }
+        const orFilter = `item_no.ilike.${prefixes[0]}% , item_no.ilike.${prefixes[1]}%`;
+        const { data } = await supabase
+          .from("inventory_history")
+          .select("item_no, item_description, week1, week2, week3, week4")
+          .or(orFilter)
+          .eq("period_label", risMonthOption);
+        historicalData = data || null;
+      }
+
+      const isCurrentMonth = monthName === currentMonth && year === new Date().getFullYear();
+      if (isCurrentMonth) {
+        // Prefer live requests for current month so we can include requester names
+        const firstDay = new Date(year, monthIndex, startDay);
+        const lastDay = new Date(year, monthIndex, endDay);
+        // Query requests for the date range; filter item_no by selected prefixes
+        let requestsQuery: any = supabase
+          .from("requests")
+          .select("item_no, quantity_requested, requested_by, inventory(description)")
+          .gte("created_at", firstDay.toISOString())
+          .lte("created_at", lastDay.toISOString());
+        if (prefixes.length === 1) {
+          requestsQuery = requestsQuery.ilike("item_no", `${prefixes[0]}%`);
+        } else {
+          const orFilterReq = `item_no.ilike.${prefixes[0]}% , item_no.ilike.${prefixes[1]}%`;
+          requestsQuery = requestsQuery.or(orFilterReq);
+        }
+        const { data: requestsData } = await requestsQuery;
+        if (requestsData && requestsData.length > 0) {
+          historyData = requestsData.map((req: any) => ({
+            item_no: req.item_no || "",
+            description: req.inventory?.description || "",
+            requested_by: req.requested_by || req.requestedBy || req.requester_name || "",
+            [`week${risWeekOption.replace("week", "")}`]: req.quantity_requested || 0,
+          }));
+        } else if (historicalData && historicalData.length > 0) {
+          historyData = historicalData;
+        }
+      } else {
+        if (historicalData && historicalData.length > 0) {
+          historyData = historicalData;
         }
       }
 
       if (!historyData || historyData.length === 0) {
-        toast.error(`No data found for ${risMonthOption} (${prefix})`);
+        toast.error(`No data found for ${risMonthOption} (${filenameFacility})`);
         setGenerating(null);
         return;
       }
@@ -1846,6 +1893,8 @@ export function AnalyticsPage() {
           ],
         ],
         startY: 48,
+        margin: { left: 14, right: 14 },
+        tableWidth: 182,
         theme: "plain",
         styles: {
           fontSize: 9,
@@ -1863,9 +1912,17 @@ export function AnalyticsPage() {
         },
       });
 
-      const bodyData = historyData
-        .sort((a, b) => (a.item_no || "").localeCompare(b.item_no || ""))
-        .map((item) => {
+      // Ensure weekly RIS separates requests by requester when building from live requests
+      // If historyData rows already contain a requester, keep them; otherwise requester will be blank.
+      // When building from current requests (requestsData), map and aggregate by item_no + requested_by.
+      let weeklyRows: any[] = [];
+      if (
+        historicalData &&
+        historicalData.length > 0 &&
+        !historicalData.some((r: any) => r.requested_by)
+      ) {
+        // Use historical snapshot rows as-is (no requester information available)
+        weeklyRows = historyData.map((item: any) => {
           const weekKey = `week${risWeekOption.replace("week", "")}`;
           const quantity = item[weekKey] || 0;
           const description =
@@ -1873,13 +1930,49 @@ export function AnalyticsPage() {
             item.description ||
             item.item_description ||
             "";
-          return [item.item_no || "", description, quantity, quantity, ""];
-        })
+          return {
+            item_no: item.item_no || "",
+            description,
+            quantity,
+            requested_by: "",
+          };
+        });
+      } else {
+        // historyData was created from requestsData for current month; aggregate by item_no + requested_by
+        const agg: Record<string, any> = {};
+        (historyData || []).forEach((it: any) => {
+          const weekKey = `week${risWeekOption.replace("week", "")}`;
+          const itemNo = it.item_no || "";
+          const requester = it.requested_by || it.requestedBy || "";
+          const key = `${itemNo}::${requester}`;
+          if (!agg[key])
+            agg[key] = {
+              item_no: itemNo,
+              description:
+                descriptionMap[itemNo] || it.description || it.item_description || "",
+              quantity: 0,
+              requested_by: requester,
+            };
+          agg[key].quantity += Number(it[weekKey] || it.quantity || 0) || 0;
+        });
+        weeklyRows = Object.values(agg);
+      }
+
+      const bodyData = weeklyRows
+        .sort((a: any, b: any) => (a.item_no || "").localeCompare(b.item_no || ""))
+        .map((item: any) => [
+          item.item_no || "",
+          item.description || "",
+          item.quantity,
+          item.quantity,
+          item.requested_by || "",
+          "",
+        ])
         .filter(
-          (row) => row[2] !== null && row[2] !== 0 && row[2] !== undefined,
+          (row: any) => row[2] !== null && row[2] !== 0 && row[2] !== undefined,
         );
 
-      while (bodyData.length < 15) bodyData.push(["", "", "", "", ""]);
+      while (bodyData.length < 15) bodyData.push(["", "", "", "", "", ""]);
 
       autoTable(doc, {
         head: [
@@ -1894,17 +1987,20 @@ export function AnalyticsPage() {
               colSpan: 2,
               styles: { halign: "center" },
             },
-            { content: "Issuance", colSpan: 2, styles: { halign: "center" } },
+            { content: "Issuance", colSpan: 3, styles: { halign: "center" } },
           ],
           [
             { content: "Description", styles: { halign: "center" } },
             { content: "Quantity", styles: { halign: "center" } },
             { content: "Quantity", styles: { halign: "center" } },
+            { content: "Name", styles: { halign: "center" } },
             { content: "Remarks", styles: { halign: "center" } },
           ],
         ],
         body: bodyData,
         startY: (doc as any).lastAutoTable.finalY,
+        margin: { left: 14, right: 14 },
+        tableWidth: 182,
         theme: "grid",
         styles: {
           fontSize: 8,
@@ -1921,10 +2017,12 @@ export function AnalyticsPage() {
           halign: "center",
         },
         columnStyles: {
-          0: { cellWidth: 25, halign: "center" },
-          1: { cellWidth: 80 },
-          2: { halign: "center" },
-          3: { halign: "center" },
+          0: { cellWidth: 18, halign: "center" },
+          1: { cellWidth: 68 },
+          2: { halign: "center", cellWidth: 14 },
+          3: { halign: "center", cellWidth: 14 },
+          4: { cellWidth: 28, halign: "center" },
+          5: { cellWidth: 40, halign: "center" },
         },
       });
 
@@ -1955,9 +2053,7 @@ export function AnalyticsPage() {
         columnStyles: { 0: { fontStyle: "italic", cellWidth: 25 } },
       });
 
-      doc.save(
-        `RIS_${risReportFacility}_${risMonthOption.replace(" ", "_")}_${risWeekOption}.pdf`,
-      );
+      doc.save(`RIS_${filenameFacility}_${risMonthOption.replace(" ", "_")}_${risWeekOption}.pdf`);
       toast.success("RIS Report Downloaded!");
     } catch (err) {
       toast.error("Failed to generate report.");
@@ -1970,7 +2066,13 @@ export function AnalyticsPage() {
   const generateRISDailyPDF = async () => {
     setGenerating("Daily");
     try {
-      const prefix = risReportFacility === "JMS" ? "JMS" : "GYM-S";
+      const prefixes =
+        risReportFacility === "ALL"
+          ? ["JMS", "GYM-S"]
+          : risReportFacility === "JMS"
+          ? ["JMS"]
+          : ["GYM-S"];
+      const filenameFacility = risReportFacility === "ALL" ? "COMBINED" : risReportFacility;
       const selectedDate = new Date(risDayOption);
       if (Number.isNaN(selectedDate.getTime())) {
         toast.error("Select a valid date.");
@@ -1983,17 +2085,24 @@ export function AnalyticsPage() {
       const endOfDay = new Date(selectedDate);
       endOfDay.setHours(23, 59, 59, 999);
 
-      const { data: requestsData } = await supabase
+      // Build requests query with prefix filtering (support combined)
+      let dayRequestsQuery: any = supabase
         .from("requests")
         .select(
           "item_no, quantity_requested, requested_by, inventory(description, unit_id, units(name))",
         )
-        .ilike("item_no", `${prefix}%`)
         .gte("created_at", startOfDay.toISOString())
         .lte("created_at", endOfDay.toISOString());
+      if (prefixes.length === 1) {
+        dayRequestsQuery = dayRequestsQuery.ilike("item_no", `${prefixes[0]}%`);
+      } else {
+        const orFilterReq = `item_no.ilike.${prefixes[0]}% , item_no.ilike.${prefixes[1]}%`;
+        dayRequestsQuery = dayRequestsQuery.or(orFilterReq);
+      }
+      const { data: requestsData } = await dayRequestsQuery;
 
       if (!requestsData || requestsData.length === 0) {
-        toast.error(`No data found for ${risDayOption} (${prefix})`);
+        toast.error(`No data found for ${risDayOption} (${filenameFacility})`);
         setGenerating(null);
         return;
       }
@@ -2182,7 +2291,7 @@ export function AnalyticsPage() {
         columnStyles: { 0: { fontStyle: "italic", cellWidth: 25 } },
       });
 
-      doc.save(`RIS_${risReportFacility}_${risDayOption}.pdf`);
+      doc.save(`RIS_${filenameFacility}_${risDayOption}.pdf`);
       toast.success("Daily RIS Report Downloaded!");
     } catch (err) {
       toast.error("Failed to generate report.");
@@ -2921,12 +3030,13 @@ export function AnalyticsPage() {
                     <select
                       value={risReportFacility}
                       onChange={(e) =>
-                        setRisReportFacility(e.target.value as "JMS" | "GYM")
+                        setRisReportFacility(e.target.value as "JMS" | "GYM" | "ALL")
                       }
                       className="w-full px-3 py-2 border-0 rounded bg-white text-gray-900 text-sm outline-none"
                     >
                       <option value="JMS">JMS Equipments</option>
                       <option value="GYM">GYM Equipments</option>
+                      <option value="ALL">Combine JMS + GYM</option>
                     </select>
                   </div>
                   <div>
@@ -3040,7 +3150,7 @@ export function AnalyticsPage() {
                   <h3 className="text-sm font-semibold mb-3 text-white">
                     2. Generate Report
                   </h3>
-                  <div className="grid grid-cols-2 gap-4 mb-6">
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-6">
                     <div>
                       <label className="block text-xs font-medium text-white/80 mb-1.5">
                         Facility Equipment
@@ -3070,6 +3180,21 @@ export function AnalyticsPage() {
                             {opt.label}
                           </option>
                         ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-white/80 mb-1.5">
+                        Report Type
+                      </label>
+                      <select
+                        value={ssmiFilter}
+                        onChange={(e) =>
+                          setSsmiFilter(e.target.value as "normal" | "in-demand")
+                        }
+                        className="w-full px-3 py-2 border-0 rounded bg-white text-gray-900 text-sm outline-none"
+                      >
+                        <option value="normal">Normal (everything)</option>
+                        <option value="in-demand">In-demand (requested only)</option>
                       </select>
                     </div>
                   </div>
