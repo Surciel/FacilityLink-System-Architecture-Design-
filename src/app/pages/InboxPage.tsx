@@ -14,6 +14,7 @@ import {
   X,
   ArrowUpDown,
   Check,
+  Edit3,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useNavigate, useLocation } from "react-router";
@@ -72,6 +73,9 @@ export function InboxPage() {
     return stored ? JSON.parse(stored) : false;
   });
   const [loading, setLoading] = useState(true);
+  const [editQtys, setEditQtys] = useState<Record<string, string>>({});
+  const [originalQtys, setOriginalQtys] = useState<Record<string, number>>({});
+  const [isSavingQty, setIsSavingQty] = useState<Record<string, boolean>>({});
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const groupRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -360,6 +364,191 @@ export function InboxPage() {
       toast.error("Error rejecting request.");
     } finally {
       setLoading(false);
+    }
+  };
+
+  // --- Inline quantity edit handlers ---
+  const startEditQty = (pkid: string, current: number) => {
+    setEditQtys((s) => ({ ...s, [pkid]: String(current) }));
+  };
+
+  const changeEditQty = (pkid: string, value: string) => {
+    // allow only numbers
+    const filtered = value.replace(/[^0-9]/g, "");
+    setEditQtys((s) => ({ ...s, [pkid]: filtered }));
+  };
+
+  const saveEditedQty = async (pkid: string) => {
+    const val = editQtys[pkid];
+    if (!val) {
+      toast.error("Quantity cannot be empty");
+      return;
+    }
+    const num = Number(val);
+    if (Number.isNaN(num) || num <= 0) {
+      toast.error("Enter a valid quantity");
+      return;
+    }
+    setIsSavingQty((s) => ({ ...s, [pkid]: true }));
+    try {
+      // Attempt a transactional server-side RPC first (recommended). If RPC isn't available, fall back to client-side logic.
+      const { data: rpcData, error: rpcErr } = await supabase.rpc(
+        "adjust_request_quantity",
+        {
+          p_pkid: pkid,
+          p_new_qty: num,
+        },
+      );
+
+      if (!rpcErr && rpcData) {
+        // rpcData may be an array of rows; check success
+        const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+        if (!row || row.success === true || row["success"] === true) {
+          const existing = groupedRequests
+            .flatMap((g) => g.items)
+            .find((it) => it.pkid === pkid) as Request | undefined;
+          if (existing && originalQtys[pkid] === undefined) {
+            setOriginalQtys((o) => ({ ...o, [pkid]: existing.quantity_requested }));
+          }
+
+          setGroupedRequests((prev) =>
+            prev.map((group) => ({
+              ...group,
+              items: group.items.map((it) =>
+                it.pkid === pkid ? { ...it, quantity_requested: num } : it,
+              ),
+            })),
+          );
+
+          toast.success("Quantity updated");
+          return;
+        }
+        // If RPC returned non-success, fall through to client-side fallback
+      }
+
+      // RPC not available or failed -> fallback to client-side delta update (existing behavior)
+      const existing = groupedRequests
+        .flatMap((g) => g.items)
+        .find((it) => it.pkid === pkid) as Request | undefined;
+      if (!existing) throw new Error("Request not found");
+      if (originalQtys[pkid] === undefined) {
+        setOriginalQtys((o) => ({ ...o, [pkid]: existing.quantity_requested }));
+      }
+
+      // If the request is already approved, apply only the delta to inventory
+      if (existing.status === "approved") {
+        const delta = num - existing.quantity_requested;
+        if (delta !== 0) {
+          // fetch inventory row
+          const { data: invRow, error: invErr } = await supabase
+            .from("inventory")
+            .select("remaining_stock")
+            .eq("item_no", existing.item_no)
+            .single();
+
+          if (invErr || !invRow) {
+            throw invErr || new Error("Inventory item not found");
+          }
+
+          const currentStock = Number(invRow.remaining_stock) || 0;
+
+          if (delta > 0) {
+            // need to subtract additional units
+            if (currentStock < delta) {
+              toast.error("Insufficient stock to increase approved quantity");
+              setIsSavingQty((s) => ({ ...s, [pkid]: false }));
+              return;
+            }
+
+            const { error: updErr } = await supabase
+              .from("inventory")
+              .update({ remaining_stock: currentStock - delta })
+              .eq("item_no", existing.item_no);
+
+            if (updErr) throw updErr;
+          } else if (delta < 0) {
+            // return units to inventory
+            const { error: updErr } = await supabase
+              .from("inventory")
+              .update({ remaining_stock: currentStock + Math.abs(delta) })
+              .eq("item_no", existing.item_no);
+
+            if (updErr) throw updErr;
+          }
+        }
+      }
+
+      // finally update the request quantity
+      const { error } = await supabase
+        .from("requests")
+        .update({ quantity_requested: num })
+        .eq("pkid", pkid);
+
+      if (error) throw error;
+
+      // update local state
+      setGroupedRequests((prev) =>
+        prev.map((group) => ({
+          ...group,
+          items: group.items.map((it) =>
+            it.pkid === pkid ? { ...it, quantity_requested: num } : it,
+          ),
+        })),
+      );
+
+      toast.success("Quantity updated");
+    } catch (err) {
+      console.error(err);
+      toast.error("Failed to update quantity");
+    } finally {
+      setIsSavingQty((s) => ({ ...s, [pkid]: false }));
+      // close edit input
+      setEditQtys((s) => {
+        const copy = { ...s };
+        delete copy[pkid];
+        return copy;
+      });
+    }
+  };
+
+  const revertEditedQty = async (pkid: string) => {
+    const orig = originalQtys[pkid];
+    if (orig === undefined) return;
+    setIsSavingQty((s) => ({ ...s, [pkid]: true }));
+    try {
+      const { error } = await supabase
+        .from("requests")
+        .update({ quantity_requested: orig })
+        .eq("pkid", pkid);
+      if (error) throw error;
+
+      setGroupedRequests((prev) =>
+        prev.map((group) => ({
+          ...group,
+          items: group.items.map((it) =>
+            it.pkid === pkid ? { ...it, quantity_requested: orig } : it,
+          ),
+        })),
+      );
+
+      // remove original record
+      setOriginalQtys((o) => {
+        const copy = { ...o };
+        delete copy[pkid];
+        return copy;
+      });
+      toast.success("Reverted to original quantity");
+    } catch (err) {
+      console.error(err);
+      toast.error("Failed to revert quantity");
+    } finally {
+      setIsSavingQty((s) => ({ ...s, [pkid]: false }));
+      // also close any open edit input
+      setEditQtys((s) => {
+        const copy = { ...s };
+        delete copy[pkid];
+        return copy;
+      });
     }
   };
 
@@ -776,16 +965,30 @@ export function InboxPage() {
                               const inventory = (item as any).inventory;
                               return (
                                 <div
-                                  key={idx}
+                                  key={item.pkid || idx}
                                   className="flex items-center justify-between text-sm py-1"
                                 >
                                   <span className="text-gray-800 font-medium">
                                     {inventory?.description || "Unknown Item"}
                                   </span>
-                                  <span className="bg-[#4A89B0] text-white px-3 py-1 rounded text-xs font-bold shadow-sm">
-                                    × {item.quantity_requested}{" "}
-                                    {inventory?.units?.name || ""}
-                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <span className="bg-[#4A89B0] text-white px-3 py-1 rounded text-xs font-bold shadow-sm">
+                                      × {item.quantity_requested} {" "}
+                                      {inventory?.units?.name || ""}
+                                    </span>
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        startEditQty(item.pkid, item.quantity_requested);
+                                        // open detail view for convenience
+                                        setSelectedGroup(group);
+                                      }}
+                                      title="Edit quantity"
+                                      className="p-1 rounded hover:bg-white/10 text-[#4A89B0]"
+                                    >
+                                      <Edit3 className="w-4 h-4" />
+                                    </button>
+                                  </div>
                                 </div>
                               );
                             })}
@@ -853,21 +1056,71 @@ export function InboxPage() {
                         <div className="mt-2 space-y-2">
                           {selectedGroup.items.map((item, idx) => (
                             <div
-                              key={idx}
+                              key={item.pkid || idx}
                               className="bg-gray-50 rounded-lg p-3"
                             >
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span className="text-sm font-medium text-gray-900">
-                                  {(item as any).inventory?.description ||
-                                    "Unknown Item"}
-                                </span>
-                                <span className="bg-blue-100 text-blue-700 text-xs px-2 py-1 rounded font-medium">
-                                  # {item.item_no}
-                                </span>
-                                <span className="bg-green-100 text-green-700 text-xs px-2 py-1 rounded font-medium">
-                                  Qty: {item.quantity_requested}{" "}
-                                  {(item as any).inventory?.units?.name || ""}
-                                </span>
+                              <div className="flex items-center gap-2 flex-wrap justify-between">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-sm font-medium text-gray-900">
+                                    {(item as any).inventory?.description ||
+                                      "Unknown Item"}
+                                  </span>
+                                  <span className="bg-blue-100 text-blue-700 text-xs px-2 py-1 rounded font-medium">
+                                    # {item.item_no}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  {editQtys[item.pkid] !== undefined ? (
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        value={editQtys[item.pkid]}
+                                        onChange={(e) =>
+                                          changeEditQty(item.pkid, e.target.value)
+                                        }
+                                        className="w-20 px-2 py-1 border border-gray-300 rounded text-sm text-center"
+                                      />
+                                      <button
+                                        onClick={() => saveEditedQty(item.pkid)}
+                                        disabled={isSavingQty[item.pkid]}
+                                        className="bg-green-100 text-green-700 px-2 py-1 rounded text-xs font-semibold"
+                                      >
+                                        <Check className="w-4 h-4" />
+                                      </button>
+                                      <button
+                                        onClick={() => setEditQtys((s) => { const c = { ...s }; delete c[item.pkid]; return c; })}
+                                        disabled={isSavingQty[item.pkid]}
+                                        className="bg-gray-100 text-gray-700 px-2 py-1 rounded text-xs font-semibold"
+                                      >
+                                        <X className="w-4 h-4" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-2">
+                                      <span className="bg-green-100 text-green-700 text-xs px-2 py-1 rounded font-medium">
+                                        Qty: {item.quantity_requested} {" "}
+                                        {(item as any).inventory?.units?.name || ""}
+                                      </span>
+                                      <button
+                                        onClick={() => startEditQty(item.pkid, item.quantity_requested)}
+                                        className="p-1 rounded hover:bg-gray-100 text-[#4A89B0]"
+                                      >
+                                        <Edit3 className="w-4 h-4" />
+                                      </button>
+                                      {originalQtys[item.pkid] !== undefined && (
+                                        <button
+                                          onClick={() => revertEditedQty(item.pkid)}
+                                          disabled={isSavingQty[item.pkid]}
+                                          className="text-xs px-2 py-1 bg-yellow-100 text-yellow-800 rounded font-semibold"
+                                        >
+                                          Undo
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
                               </div>
                             </div>
                           ))}
