@@ -59,6 +59,11 @@ export function UserRequestPage() {
     college: "",
     department: "",
   });
+  const [manualBackfill, setManualBackfill] = useState({
+    enabled: false,
+    date: new Date().toISOString().slice(0, 10),
+    reason: "Power outage backfill",
+  });
 
   const OFFICE_ALLOWED_ITEMS = [
     "JMS134",
@@ -498,6 +503,21 @@ export function UserRequestPage() {
       toast.error("Please enter your department");
       return false;
     }
+    if (manualBackfill.enabled) {
+      const selectedDate = new Date(`${manualBackfill.date}T00:00:00`);
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      if (Number.isNaN(selectedDate.getTime())) {
+        toast.error("Please choose a valid manual backfill date");
+        return false;
+      }
+
+      if (selectedDate > today) {
+        toast.error("Manual backfill requests cannot be dated in the future");
+        return false;
+      }
+    }
     return true;
   };
 
@@ -585,8 +605,12 @@ export function UserRequestPage() {
       const phTime = new Date(
         new Date().toLocaleString("en-US", { timeZone: "Asia/Manila" }),
       );
+      const effectiveRequestDate = manualBackfill.enabled
+        ? new Date(`${manualBackfill.date}T00:00:00`)
+        : phTime;
 
-      // 3. Insert into requests table WITH 'pending' status
+      // 3. Insert into requests table WITH 'pending' status.
+      // If a power outage happened, staff may manually backfill requests using the original date.
       const requestsToInsert = validatedItems.map((item) => ({
         item_no: item.id,
         quantity_requested: item.quantity,
@@ -599,6 +623,7 @@ export function UserRequestPage() {
         department: department,
         request_group_id: requestGroupId,
         created_at: phTime.toISOString(),
+        request_date: effectiveRequestDate.toISOString(),
         status: "pending",
       }));
 
@@ -667,6 +692,11 @@ export function UserRequestPage() {
       facultyId: "+63 ",
       college: "",
       department: "",
+    });
+    setManualBackfill({
+      enabled: false,
+      date: new Date().toISOString().slice(0, 10),
+      reason: "Power outage backfill",
     });
     setItems([
       {
@@ -988,6 +1018,45 @@ export function UserRequestPage() {
                     </select>
                   </div>
                 )}
+
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-4">
+                  <label className="flex items-center gap-3 text-sm font-medium text-gray-800">
+                    <input
+                      type="checkbox"
+                      checked={manualBackfill.enabled}
+                      onChange={(e) =>
+                        setManualBackfill((prev) => ({
+                          ...prev,
+                          enabled: e.target.checked,
+                          date: e.target.checked ? prev.date : prev.date,
+                        }))
+                      }
+                      className="h-4 w-4 rounded border-gray-300 text-amber-600 focus:ring-amber-500"
+                    />
+                    This is a manual backfill for a power outage / downtime period
+                  </label>
+                  {manualBackfill.enabled && (
+                    <div className="mt-3 space-y-2">
+                      <label className="block text-sm font-medium text-gray-700">
+                        Effective request date
+                      </label>
+                      <input
+                        type="date"
+                        value={manualBackfill.date}
+                        onChange={(e) =>
+                          setManualBackfill((prev) => ({
+                            ...prev,
+                            date: e.target.value,
+                          }))
+                        }
+                        className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
+                      />
+                      <p className="text-xs text-amber-700">
+                        Enter the date the request was originally made. The system will record it as a manual outage backfill entry.
+                      </p>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex justify-end pt-4">
