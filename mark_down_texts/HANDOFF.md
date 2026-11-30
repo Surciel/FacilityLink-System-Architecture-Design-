@@ -29,7 +29,7 @@ A full integrity assessment was done before adding new features. **No applicatio
 | This handoff doc | Done; committed |
 | Code changes | Phase 0 only: the Inbox quantity edit and Undo now go through `adjust_request_quantity` with no client fallback |
 | Phase 0 | **Prepared, not applied (2026-11-30).** Migrations in `supabase/migrations/`, tested locally; see [PHASE_0_SECURITY_FIXES.md](PHASE_0_SECURITY_FIXES.md). The Supabase project is reachable again. |
-| Phase 1 design | Settled, all blocking decisions made. Can be written as migrations on a branch before the DB is back. |
+| Phase 1 | **Prepared, not applied (2026-11-30).** Ledger, approve_and_issue, archive, loans and the cutover script, tested locally; see [PHASE_1_STOCK_LEDGER.md](PHASE_1_STOCK_LEDGER.md). Cutover runs on the day the Phase 2 screens go live. |
 | Branch `checkpoint/power-outage-backfill-prechange` | Unmerged. **Do not merge as it is** (assessment section 8). |
 
 ### Waiting on
