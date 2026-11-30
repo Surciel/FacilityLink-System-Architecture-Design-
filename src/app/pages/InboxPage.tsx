@@ -1,1095 +1,534 @@
-import { useState, useEffect, useRef } from "react";
-import {
-  Search,
-  Filter,
-  Clock,
-  AlertCircle,
-  Calendar,
-  PackageOpen,
-  LayoutDashboard,
-  Inbox,
-  BarChart3,
-  LogOut,
-  Trash2,
-  X,
-  ArrowUpDown,
-  Check,
-  Edit3,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
+import { Ban, Check, ChevronLeft, ChevronRight, RefreshCw, Search, XCircle } from "lucide-react";
 import { toast } from "sonner";
-import { useNavigate, useLocation } from "react-router";
 import { supabase } from "../../supabaseClient";
+import {
+  api,
+  errorMessage,
+  formatDate,
+  formatDateTime,
+  manilaToday,
+  QTY_REASON_LABEL,
+  type QtyReason,
+  type RequestStatus,
+  type SupplyRequest,
+} from "../../lib/api";
+import {
+  btnDanger,
+  btnPrimary,
+  btnSecondary,
+  Card,
+  Empty,
+  ErrorBox,
+  Field,
+  inputCls,
+  Loading,
+  Modal,
+  PageHeader,
+  StatusBadge,
+  toInt,
+} from "../components/admin/ui";
+import { useAdmin } from "./AdminLayout";
 
-interface Request {
-  pkid: string;
-  requested_by: string;
-  department: string;
-  item_no: string;
-  quantity_requested: number;
-  created_at: string;
-  request_group_id: string | null;
-  requester_type?: "student" | "faculty" | null;
-  requester_info?: string | null;
-  status?: string;
-}
-
-interface GroupedRequest {
-  group_id: string;
-  requested_by: string;
-  department: string;
-  created_at: string;
-  requester_type?: "student" | "faculty" | null;
-  requester_info?: string | null;
-  items: Request[];
-  status?: string;
-}
+const TABS: { key: RequestStatus | "all"; label: string }[] = [
+  { key: "pending", label: "Pending" },
+  { key: "issued", label: "Issued" },
+  { key: "rejected", label: "Rejected" },
+  { key: "cancelled", label: "Cancelled" },
+  { key: "all", label: "All" },
+];
+const PAGE_SIZE = 20;
 
 export function InboxPage() {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const [groupedRequests, setGroupedRequests] = useState<GroupedRequest[]>([]);
-  const [selectedGroup, setSelectedGroup] = useState<GroupedRequest | null>(
-    null,
-  );
-  const [searchQuery, setSearchQuery] = useState("");
-  const [sortOption, setSortOption] = useState<
-    | "date-newest"
-    | "date-oldest"
-    | "requester-az"
-    | "requester-za"
-    | "department-az"
-    | "department-za"
-    | "items-most"
-    | "items-few"
-  >("date-newest");
-  const [isSidebarExpanded, setIsSidebarExpanded] = useState(() => {
-    if (typeof window === "undefined") return false;
-    const stored = localStorage.getItem("sidebarExpanded");
-    return stored ? JSON.parse(stored) : false;
-  });
-  const [isSidebarPinned, setIsSidebarPinned] = useState(() => {
-    if (typeof window === "undefined") return false;
-    const stored = localStorage.getItem("sidebarPinned");
-    return stored ? JSON.parse(stored) : false;
-  });
-  const [loading, setLoading] = useState(true);
-  const [editQtys, setEditQtys] = useState<Record<string, string>>({});
-  const [originalQtys, setOriginalQtys] = useState<Record<string, number>>({});
-  const [isSavingQty, setIsSavingQty] = useState<Record<string, boolean>>({});
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
-  const groupRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const subscriptionRef = useRef<ReturnType<typeof supabase.channel> | null>(
-    null,
-  );
+  const [params, setParams] = useSearchParams();
+  const status = (TABS.find((t) => t.key === params.get("status"))?.key ?? "pending") as RequestStatus | "all";
+  const query = params.get("q") ?? "";
+  const sort = params.get("sort") === "oldest" ? "oldest" : "newest";
+  const page = Math.max(1, parseInt(params.get("page") ?? "1", 10) || 1);
 
-  // Authentication and session check
-  useEffect(() => {
-    const checkAuth = async () => {
-      const role = localStorage.getItem("facility_link_role");
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
+  const { refreshPending } = useAdmin();
+  const [searchText, setSearchText] = useState(query);
+  const [rows, setRows] = useState<SupplyRequest[] | null>(null);
+  const [total, setTotal] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [newArrivals, setNewArrivals] = useState(0);
+  const [approving, setApproving] = useState<SupplyRequest | null>(null);
+  const [rejecting, setRejecting] = useState<SupplyRequest | null>(null);
+  const [cancelling, setCancelling] = useState<SupplyRequest | null>(null);
 
-      if (role !== "admin" || !session) {
-        toast.error("Unauthorized access. Please login as admin.");
-        navigate("/admin/login");
-      }
-    };
-
-    checkAuth();
-  }, [navigate]);
-
-  useEffect(() => {
-    fetchRequests(); // Initial load only
-
-    // Unsubscribe from previous subscription if it exists
-    if (subscriptionRef.current) {
-      subscriptionRef.current.unsubscribe();
+  const setParam = (changes: Record<string, string | null>) => {
+    const next = new URLSearchParams(params);
+    for (const [k, v] of Object.entries(changes)) {
+      if (v === null || v === "") next.delete(k);
+      else next.set(k, v);
     }
+    setParams(next, { replace: true });
+  };
 
-    // Set up ultra-efficient real-time state mutation
-    const subscription = supabase
-      .channel("requests-channel")
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "requests",
-        },
-        async (payload) => {
-          if (payload.eventType === "INSERT") {
-            // Memory-Efficient: Fetch ONLY the missing joined data for this specific new row
-            const { data: newReq, error } = await supabase
-              .from("requests")
-              .select(
-                "pkid, requested_by, department, item_no, quantity_requested, created_at, request_group_id, requester_type, requester_info, status, inventory(description, unit_id, units(name))",
-              )
-              .eq("pkid", payload.new.pkid)
-              .single();
+  const load = useCallback(async () => {
+    try {
+      const res = await api.listRequests({ status, search: query, sort, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE });
+      setRows(res.rows);
+      setTotal(res.total);
+      setError(null);
+      setNewArrivals(0);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }, [status, query, sort, page]);
 
-            if (newReq && !error) {
-              setGroupedRequests((prev) => {
-                const groupKey = newReq.request_group_id || newReq.pkid;
-                const existingGroupIndex = prev.findIndex(
-                  (g) => g.group_id === groupKey,
-                );
+  useEffect(() => {
+    setRows(null);
+    load();
+  }, [load]);
 
-                if (existingGroupIndex >= 0) {
-                  // Append to existing group (e.g., when a user requests 5 items at once)
-                  const updatedGroups = [...prev];
-                  updatedGroups[existingGroupIndex] = {
-                    ...updatedGroups[existingGroupIndex],
-                    items: [...updatedGroups[existingGroupIndex].items, newReq],
-                  };
-                  return updatedGroups;
-                } else {
-                  // Create a brand new group at the very top of the inbox
-                  const newGroup: GroupedRequest = {
-                    group_id: groupKey,
-                    requested_by: newReq.requested_by,
-                    department: newReq.department,
-                    created_at: newReq.created_at,
-                    requester_type: newReq.requester_type,
-                    requester_info: newReq.requester_info,
-                    status: newReq.status || "pending",
-                    items: [newReq],
-                  };
-                  return [newGroup, ...prev];
-                }
-              });
-            }
-          } else if (payload.eventType === "UPDATE") {
-            // Memory-Efficient: Update state directly without ANY database reads
-            setGroupedRequests((prev) => {
-              // If the request was rejected, remove it from the inbox entirely
-              if (payload.new.status === "rejected") {
-                return prev.filter(
-                  (group) =>
-                    !group.items.some((item) => item.pkid === payload.new.pkid),
-                );
-              }
+  // Search box: wait until typing stops
+  useEffect(() => {
+    if (searchText === query) return;
+    const t = setTimeout(() => setParam({ q: searchText.trim() || null, page: null }), 350);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchText]);
 
-              // Otherwise, update the status of the matching group
-              return prev.map((group) => {
-                const hasItem = group.items.some(
-                  (item) => item.pkid === payload.new.pkid,
-                );
-                if (hasItem) {
-                  return { ...group, status: payload.new.status };
-                }
-                return group;
-              });
-            });
-          } else if (payload.eventType === "DELETE") {
-            // Safely remove deleted items from the UI
-            setGroupedRequests((prev) =>
-              prev.filter(
-                (group) =>
-                  !group.items.some((item) => item.pkid === payload.old.pkid),
-              ),
-            );
-          }
-        },
-      )
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          console.log("Inbox real-time subscription active");
+  // Realtime: refresh this page when requests change; announce new ones
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const channel = supabase
+      .channel("inbox-requests")
+      .on("postgres_changes", { event: "*", schema: "public", table: "supply_requests" }, (payload) => {
+        if (payload.eventType === "INSERT") {
+          setNewArrivals((n) => n + 1);
+          toast.info("New request received");
         }
-      });
-
-    subscriptionRef.current = subscription;
-
-    // Cleanup subscription on unmount
+        clearTimeout(timer);
+        timer = setTimeout(() => loadRef.current(), 400);
+      })
+      .subscribe();
     return () => {
-      if (subscriptionRef.current) {
-        subscriptionRef.current.unsubscribe();
-      }
+      clearTimeout(timer);
+      supabase.removeChannel(channel);
     };
   }, []);
 
-  useEffect(() => {
-    if (!loading && groupedRequests.length > 0) {
-      const state = location.state as { selectedGroupKey?: string } | null;
-      if (state?.selectedGroupKey) {
-        const matchingGroup = groupedRequests.find(
-          (group) => group.group_id === state.selectedGroupKey,
-        );
-        if (matchingGroup) {
-          setSelectedGroup(matchingGroup);
-          // Scroll to the selected group
-          const selectedKey = state.selectedGroupKey;
-          setTimeout(() => {
-            const groupElement = groupRefs.current[selectedKey];
-            if (groupElement) {
-              groupElement.scrollIntoView({
-                behavior: "smooth",
-                block: "center",
-              });
-            }
-          }, 0);
-        }
-      }
-    }
-  }, [loading, groupedRequests, location.state]);
-
-  useEffect(() => {
-    localStorage.setItem("sidebarExpanded", JSON.stringify(isSidebarExpanded));
-  }, [isSidebarExpanded]);
-
-  useEffect(() => {
-    localStorage.setItem("sidebarPinned", JSON.stringify(isSidebarPinned));
-  }, [isSidebarPinned]);
-
-  // Reset to first page when search or sort changes
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [searchQuery, sortOption]);
-
-  const fetchRequests = async () => {
-    setLoading(true);
-    const { data, error } = await supabase
-      .from("requests")
-      .select(
-        "pkid, requested_by, department, item_no, quantity_requested, created_at, request_group_id, requester_type, requester_info, status, inventory(description, unit_id, units(name))",
-      )
-      .neq("status", "rejected") // 1. Filter out rejected items at the database level
-      .order("created_at", { ascending: false })
-      .limit(500); // 2. Place a hard ceiling to prevent browser crashes
-
-    if (error) {
-      toast.error("Failed to load requests");
-      console.error(error);
-      setLoading(false);
-      return;
-    }
-
-    const groups: Record<string, GroupedRequest> = {};
-
-    (data || []).forEach((req: any) => {
-      const groupKey = req.request_group_id || req.pkid;
-      if (!groups[groupKey]) {
-        groups[groupKey] = {
-          group_id: groupKey,
-          requested_by: req.requested_by,
-          department: req.department,
-          created_at: req.created_at,
-          requester_type: req.requester_type,
-          requester_info: req.requester_info,
-          status: req.status || "pending",
-          items: [],
-        };
-      }
-      // Add inventory data to request object
-      const requestItem: Request = {
-        ...req,
-      };
-      groups[groupKey].items.push(requestItem);
-    });
-
-    const sorted = Object.values(groups).sort(
-      (a, b) =>
-        new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-    );
-
-    // Exclude rejected request groups from the inbox view
-    const visible = sorted.filter((g) => (g.status || "") !== "rejected");
-    setGroupedRequests(visible);
-    setLoading(false);
+  const afterChange = () => {
+    load();
+    refreshPending();
   };
 
-  const handleApproveRequest = async (group: GroupedRequest) => {
-    setLoading(true);
-    try {
-      const itemIds = group.items.map((i) => i.item_no);
-      const { data: inventoryItems, error: fetchError } = await supabase
-        .from("inventory")
-        .select("item_no, remaining_stock")
-        .in("item_no", itemIds);
-
-      if (fetchError || !inventoryItems) throw fetchError;
-
-      for (const item of group.items) {
-        const invItem = inventoryItems.find((i) => i.item_no === item.item_no);
-        if (!invItem || invItem.remaining_stock < item.quantity_requested) {
-          toast.error(
-            `Insufficient stock for ${(item as any).inventory?.description}. Cannot approve.`,
-          );
-          setLoading(false);
-          return;
-        }
-      }
-
-      await Promise.all(
-        group.items.map(async (item) => {
-          const invItem = inventoryItems.find(
-            (i) => i.item_no === item.item_no,
-          )!;
-          return supabase
-            .from("inventory")
-            .update({
-              remaining_stock:
-                invItem.remaining_stock - item.quantity_requested,
-            })
-            .eq("item_no", item.item_no);
-        }),
-      );
-
-      const pkidList = group.items.map((i) => i.pkid);
-      await supabase
-        .from("requests")
-        .update({ status: "approved" })
-        .in("pkid", pkidList);
-
-      toast.success("Request approved and stock updated!");
-    } catch (err) {
-      toast.error("Error approving request.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleRejectRequest = async (group: GroupedRequest) => {
-    setLoading(true);
-    try {
-      const pkidList = group.items.map((i) => i.pkid);
-      await supabase
-        .from("requests")
-        .update({ status: "rejected" })
-        .in("pkid", pkidList);
-
-      toast.success("Request rejected.");
-    } catch (err) {
-      toast.error("Error rejecting request.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // --- Inline quantity edit handlers ---
-  const startEditQty = (pkid: string, current: number) => {
-    setEditQtys((s) => ({ ...s, [pkid]: String(current) }));
-  };
-
-  const changeEditQty = (pkid: string, value: string) => {
-    // allow only numbers
-    const filtered = value.replace(/[^0-9]/g, "");
-    setEditQtys((s) => ({ ...s, [pkid]: filtered }));
-  };
-
-  const saveEditedQty = async (pkid: string) => {
-    const val = editQtys[pkid];
-    if (!val) {
-      toast.error("Quantity cannot be empty");
-      return;
-    }
-    const num = Number(val);
-    if (!Number.isInteger(num) || num <= 0) {
-      toast.error("Enter a valid quantity");
-      return;
-    }
-    setIsSavingQty((s) => ({ ...s, [pkid]: true }));
-    try {
-      // adjust_request_quantity changes the quantity and, for approved
-      // requests, moves stock by the difference in one transaction. It only
-      // runs for admins. There is no client-side fallback any more: the old
-      // fallback ran after a failed RPC and applied the change a second time.
-      const { data: rpcData, error: rpcErr } = await supabase.rpc(
-        "adjust_request_quantity",
-        {
-          p_pkid: pkid,
-          p_new_qty: num,
-        },
-      );
-      if (rpcErr) throw rpcErr;
-
-      const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-      if (!row || row.success !== true) {
-        toast.error(
-          row?.message === "insufficient stock"
-            ? "Insufficient stock to increase approved quantity"
-            : `Could not update quantity: ${row?.message ?? "no response"}`,
-        );
-        return;
-      }
-
-      const existing = groupedRequests
-        .flatMap((g) => g.items)
-        .find((it) => it.pkid === pkid) as Request | undefined;
-      if (existing && originalQtys[pkid] === undefined) {
-        setOriginalQtys((o) => ({ ...o, [pkid]: existing.quantity_requested }));
-      }
-
-      setGroupedRequests((prev) =>
-        prev.map((group) => ({
-          ...group,
-          items: group.items.map((it) =>
-            it.pkid === pkid ? { ...it, quantity_requested: num } : it,
-          ),
-        })),
-      );
-
-      toast.success("Quantity updated");
-    } catch (err) {
-      console.error(err);
-      toast.error("Failed to update quantity");
-    } finally {
-      setIsSavingQty((s) => ({ ...s, [pkid]: false }));
-      // close edit input
-      setEditQtys((s) => {
-        const copy = { ...s };
-        delete copy[pkid];
-        return copy;
-      });
-    }
-  };
-
-  const revertEditedQty = async (pkid: string) => {
-    const orig = originalQtys[pkid];
-    if (orig === undefined) return;
-    setIsSavingQty((s) => ({ ...s, [pkid]: true }));
-    try {
-      // Go through the same server function as an edit, so an approved
-      // request's stock is moved back too (a plain update left it wrong).
-      const { data: rpcData, error } = await supabase.rpc(
-        "adjust_request_quantity",
-        {
-          p_pkid: pkid,
-          p_new_qty: orig,
-        },
-      );
-      if (error) throw error;
-
-      const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-      if (!row || row.success !== true) {
-        toast.error(
-          row?.message === "insufficient stock"
-            ? "Not enough stock to undo this change"
-            : `Could not revert quantity: ${row?.message ?? "no response"}`,
-        );
-        return;
-      }
-
-      setGroupedRequests((prev) =>
-        prev.map((group) => ({
-          ...group,
-          items: group.items.map((it) =>
-            it.pkid === pkid ? { ...it, quantity_requested: orig } : it,
-          ),
-        })),
-      );
-
-      // remove original record
-      setOriginalQtys((o) => {
-        const copy = { ...o };
-        delete copy[pkid];
-        return copy;
-      });
-      toast.success("Reverted to original quantity");
-    } catch (err) {
-      console.error(err);
-      toast.error("Failed to revert quantity");
-    } finally {
-      setIsSavingQty((s) => ({ ...s, [pkid]: false }));
-      // also close any open edit input
-      setEditQtys((s) => {
-        const copy = { ...s };
-        delete copy[pkid];
-        return copy;
-      });
-    }
-  };
-
-  const filteredGroups = groupedRequests.filter(
-    (group) =>
-      (group.requested_by?.toLowerCase() || "").includes(
-        searchQuery.toLowerCase(),
-      ) ||
-      (group.department?.toLowerCase() || "").includes(
-        searchQuery.toLowerCase(),
-      ) ||
-      group.items.some((i) =>
-        ((i as any).inventory?.description?.toLowerCase() || "").includes(
-          searchQuery.toLowerCase(),
-        ),
-      ),
-  );
-
-  const menuItems = [
-    { path: "/admin", icon: LayoutDashboard, label: "Dashboard" },
-    { path: "/admin/inbox", icon: Inbox, label: "Inbox" },
-    { path: "/admin/inventory", icon: PackageOpen, label: "Inventory" },
-    { path: "/admin/analytics", icon: BarChart3, label: "Analytics Report" },
-  ];
-
-  const handleLogout = async () => {
-    await supabase.auth.signOut();
-    localStorage.removeItem("facility_link_role");
-    localStorage.removeItem("facility_link_user");
-    toast.success("Logged out successfully");
-    navigate("/admin/login");
-  };
-
-  const getSortedGroups = (groups: GroupedRequest[]) => {
-    const sorted = [...groups];
-
-    switch (sortOption) {
-      case "date-newest":
-        return sorted.sort(
-          (a, b) =>
-            new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-        );
-      case "date-oldest":
-        return sorted.sort(
-          (a, b) =>
-            new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-        );
-      case "requester-az":
-        return sorted.sort((a, b) =>
-          (a.requested_by || "").localeCompare(b.requested_by || ""),
-        );
-      case "requester-za":
-        return sorted.sort((a, b) =>
-          (b.requested_by || "").localeCompare(a.requested_by || ""),
-        );
-      case "department-az":
-        return sorted.sort((a, b) =>
-          (a.department || "").localeCompare(b.department || ""),
-        );
-      case "department-za":
-        return sorted.sort((a, b) =>
-          (b.department || "").localeCompare(a.department || ""),
-        );
-      case "items-most":
-        return sorted.sort((a, b) => b.items.length - a.items.length);
-      case "items-few":
-        return sorted.sort((a, b) => a.items.length - b.items.length);
-      default:
-        return sorted;
-    }
-  };
-
-  // Pagination calculations
-  const sortedAndFilteredGroups = getSortedGroups(filteredGroups);
-  const totalPages = Math.ceil(sortedAndFilteredGroups.length / pageSize);
-  const startIndex = (currentPage - 1) * pageSize;
-  const endIndex = startIndex + pageSize;
-  const paginatedGroups = sortedAndFilteredGroups.slice(startIndex, endIndex);
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const from = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const to = Math.min(total, page * PAGE_SIZE);
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      {/* Top Navigation Bar */}
-      <header className="bg-white shadow-sm fixed top-0 left-0 right-0 z-30">
-        <div className="flex items-center justify-between px-4 lg:px-6 h-16">
-          <div className="flex items-center gap-3">
-            <div className="bg-[#4A89B0] p-2 rounded-lg">
-              <PackageOpen className="w-6 h-6 text-white" />
-            </div>
-            <div>
-              <h1 className="font-bold text-gray-900">
-                FacilityLink: Centralized Inventory System
-              </h1>
-              <p className="text-xs text-gray-500">Admin Portal</p>
-            </div>
-          </div>
-          <button
-            onClick={handleLogout}
-            className="flex items-center gap-2 px-4 py-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-          >
-            <LogOut className="w-5 h-5" />
-            <span className="hidden sm:inline">Logout</span>
+    <div>
+      <PageHeader
+        title="Inbox"
+        subtitle="Approve and issue in one step. Stock is deducted when you issue."
+        actions={
+          <button className={btnSecondary} onClick={() => load()}>
+            <RefreshCw className="w-4 h-4" /> Refresh
           </button>
-        </div>
-      </header>
+        }
+      />
 
-      {/* Sidebar */}
-      <aside
-        onMouseEnter={() => !isSidebarPinned && setIsSidebarExpanded(true)}
-        onMouseLeave={() => {
-          setIsSidebarExpanded(false);
-          setIsSidebarPinned(false);
-        }}
-        className={`fixed top-16 left-0 bottom-0 bg-white shadow-lg transition-all duration-300 z-20 ${
-          isSidebarExpanded || isSidebarPinned ? "w-64" : "w-20"
-        }`}
-      >
-        <nav className="p-4 space-y-2">
-          {menuItems.map((item) => {
-            const Icon = item.icon;
-            const active = item.path === "/admin/inbox";
-            return (
+      <Card className="p-3 mb-4">
+        <div className="flex flex-col lg:flex-row gap-3 lg:items-center">
+          <div className="flex flex-wrap gap-1" role="tablist">
+            {TABS.map((t) => (
               <button
-                key={item.path}
-                onClick={() => {
-                  setIsSidebarPinned(true);
-                  setIsSidebarExpanded(true);
-                  navigate(item.path);
-                }}
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg transition-all ${
-                  active
-                    ? "bg-[#4A89B0] text-white shadow-md"
-                    : "text-gray-700 hover:bg-gray-100"
+                key={t.key}
+                role="tab"
+                aria-selected={status === t.key}
+                onClick={() => setParam({ status: t.key === "pending" ? null : t.key, page: null })}
+                className={`px-3 py-1.5 rounded-lg text-sm font-medium ${
+                  status === t.key ? "bg-[#4A89B0] text-white" : "text-gray-700 hover:bg-gray-100"
                 }`}
               >
-                <Icon className="w-5 h-5 flex-shrink-0" />
-                <span
-                  className={`font-medium whitespace-nowrap transition-opacity duration-300 ${
-                    isSidebarExpanded || isSidebarPinned
-                      ? "opacity-100"
-                      : "opacity-0 w-0 overflow-hidden"
-                  }`}
-                >
-                  {item.label}
-                </span>
+                {t.label}
               </button>
-            );
-          })}
-        </nav>
-      </aside>
-
-      {/* Main Content */}
-      <main
-        className={`pt-16 transition-all duration-300 ${
-          isSidebarExpanded || isSidebarPinned ? "pl-64" : "pl-20"
-        }`}
-      >
-        <div className="p-4 lg:p-8">
-          <div className="space-y-6">
-            {/* Header */}
-            <div>
-              <h1 className="text-3xl font-bold text-gray-900">Requests</h1>
-              <p className="text-gray-600 mt-1">View all inventory requests</p>
+            ))}
+          </div>
+          <div className="flex-1 flex flex-col sm:flex-row gap-2 lg:justify-end">
+            <div className="relative sm:w-80">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+              <input
+                className={`${inputCls} pl-9`}
+                placeholder="Search name, ref no, item, department…"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                aria-label="Search requests"
+              />
             </div>
-
-            {/* Filters */}
-            <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">
-                    Search
-                  </label>
-                  <div className="relative">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search by name, department, or item..."
-                      className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-2">
-                    Sort By
-                  </label>
-                  <select
-                    value={sortOption}
-                    onChange={(e) =>
-                      setSortOption(
-                        e.target.value as
-                          | "date-newest"
-                          | "date-oldest"
-                          | "requester-az"
-                          | "requester-za"
-                          | "department-az"
-                          | "department-za"
-                          | "items-most"
-                          | "items-few",
-                      )
-                    }
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                  >
-                    <option value="date-newest">Date (Newest First)</option>
-                    <option value="date-oldest">Date (Oldest First)</option>
-                    <option value="requester-az">Requester Name (A-Z)</option>
-                    <option value="requester-za">Requester Name (Z-A)</option>
-                    <option value="department-az">Department (A-Z)</option>
-                    <option value="department-za">Department (Z-A)</option>
-                    <option value="items-most">
-                      Number of Items (Most to Few)
-                    </option>
-                    <option value="items-few">
-                      Number of Items (Few to Most)
-                    </option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Pagination Controls */}
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-                <div className="flex items-center gap-2 text-sm text-gray-600">
-                  <Filter className="w-4 h-4" />
-                  <span>
-                    Showing {startIndex + 1}-
-                    {Math.min(endIndex, sortedAndFilteredGroups.length)} of{" "}
-                    {sortedAndFilteredGroups.length} requests
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-3">
-                  {/* Items per page selector */}
-                  <div className="flex items-center gap-2">
-                    <label className="text-sm text-gray-600">Show:</label>
-                    <select
-                      value={pageSize}
-                      onChange={(e) => {
-                        setPageSize(Number(e.target.value));
-                        setCurrentPage(1);
-                      }}
-                      className="px-3 py-1 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                    >
-                      <option value={10}>10</option>
-                      <option value={20}>20</option>
-                    </select>
-                  </div>
-
-                  {/* Pagination buttons */}
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() =>
-                        setCurrentPage(Math.max(1, currentPage - 1))
-                      }
-                      disabled={currentPage === 1}
-                      className="px-3 py-1 border border-gray-300 rounded-lg text-sm hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                    >
-                      ←
-                    </button>
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-gray-600">Page</span>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={currentPage}
-                        onChange={(e) => {
-                          const inputValue = e.target.value.replace(/\D/g, "");
-                          if (inputValue === "") {
-                            setCurrentPage(1);
-                          } else {
-                            const pageNum = Math.max(
-                              1,
-                              Math.min(Number(inputValue), totalPages),
-                            );
-                            setCurrentPage(pageNum);
-                          }
-                        }}
-                        onFocus={(e) => {
-                          e.currentTarget.select();
-                        }}
-                        onMouseUp={(e) => {
-                          e.currentTarget.select();
-                        }}
-                        style={{
-                          MozAppearance: "textfield",
-                        }}
-                        className="w-12 px-2 py-1 border border-gray-300 rounded text-sm text-center focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                      />
-                      <span className="text-sm text-gray-600">
-                        of {Math.max(1, totalPages)}
-                      </span>
-                    </div>
-                    <button
-                      onClick={() =>
-                        setCurrentPage(Math.min(totalPages, currentPage + 1))
-                      }
-                      disabled={currentPage >= totalPages}
-                      className="px-3 py-1 border border-gray-300 rounded-lg text-sm hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                    >
-                      →
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Request List + Detail */}
-            <div className="grid lg:grid-cols-3 gap-6">
-              {/* List */}
-              <div className="lg:col-span-2 space-y-3">
-                {loading ? (
-                  <div className="bg-white rounded-lg p-12 text-center text-gray-400">
-                    Loading requests...
-                  </div>
-                ) : filteredGroups.length === 0 ? (
-                  <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-12 text-center">
-                    <AlertCircle className="w-12 h-12 text-gray-400 mx-auto mb-4" />
-                    <p className="text-gray-600">No requests found</p>
-                  </div>
-                ) : (
-                  paginatedGroups.map((group) => {
-                    const isPending = group.status === "pending";
-                    const isApproved = group.status === "approved";
-                    const isRejected = group.status === "rejected";
-
-                    const cardTheme = isPending
-                      ? "border-yellow-300 bg-yellow-50"
-                      : isApproved
-                        ? "border-green-300 bg-green-50"
-                        : isRejected
-                          ? "border-red-300 bg-red-50"
-                          : "border-gray-200 bg-white";
-
-                    return (
-                      <div
-                        key={group.group_id}
-                        ref={(el) => {
-                          if (el) groupRefs.current[group.group_id] = el;
-                        }}
-                        onClick={() => setSelectedGroup(group)}
-                        className={`rounded-lg shadow-sm border-2 cursor-pointer transition-all hover:shadow-md ${cardTheme} ${
-                          selectedGroup?.group_id === group.group_id
-                            ? "ring-2 ring-offset-2 ring-[#4A89B0]"
-                            : ""
-                        }`}
-                      >
-                        <div className="p-5">
-                          <div className="flex items-start justify-between mb-3">
-                            <div>
-                              <div className="flex items-center gap-2 mb-1">
-                                <h3 className="font-bold text-gray-900 text-lg">
-                                  {group.requested_by}
-                                </h3>
-                                <span className="text-sm text-gray-600">
-                                  ({group.department})
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-3 mt-1">
-                                <span className="flex items-center gap-1 text-sm text-gray-500">
-                                  <Calendar className="w-4 h-4" />
-                                  {new Date(
-                                    group.created_at,
-                                  ).toLocaleDateString()}
-                                </span>
-                                <span
-                                  className={`px-2 py-0.5 rounded text-xs font-bold uppercase tracking-wider ${
-                                    isPending
-                                      ? "bg-yellow-200 text-yellow-800"
-                                      : isApproved
-                                        ? "bg-green-200 text-green-800"
-                                        : "bg-red-200 text-red-800"
-                                  }`}
-                                >
-                                  {group.status || "Pending"}
-                                </span>
-                              </div>
-                            </div>
-
-                            <div className="flex flex-col items-end gap-2">
-                              <span className="text-sm font-medium text-gray-600">
-                                {group.items.length} item
-                                {group.items.length > 1 ? "s" : ""}
-                              </span>
-
-                              {isPending && (
-                                <div className="flex items-center gap-2 mt-1">
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleApproveRequest(group);
-                                    }}
-                                    className="flex items-center gap-1 text-sm bg-green-100 text-green-700 hover:bg-green-200 px-3 py-1.5 rounded-lg transition-colors border border-green-300 font-semibold"
-                                  >
-                                    <Check className="w-4 h-4" /> Approve
-                                  </button>
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleRejectRequest(group);
-                                    }}
-                                    className="flex items-center gap-1 text-sm bg-red-100 text-red-600 hover:bg-red-200 px-3 py-1.5 rounded-lg transition-colors border border-red-300 font-semibold"
-                                  >
-                                    <X className="w-4 h-4" /> Reject
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="bg-white/60 rounded-lg p-3 space-y-2 mt-2">
-                            <div className="text-sm font-medium text-gray-700">
-                              Requested Items:
-                            </div>
-                            {group.items.map((item, idx) => {
-                              const inventory = (item as any).inventory;
-                              return (
-                                <div
-                                  key={item.pkid || idx}
-                                  className="flex items-center justify-between text-sm py-1"
-                                >
-                                  <span className="text-gray-800 font-medium">
-                                    {inventory?.description || "Unknown Item"}
-                                  </span>
-                                  <div className="flex items-center gap-2">
-                                    <span className="bg-[#4A89B0] text-white px-3 py-1 rounded text-xs font-bold shadow-sm">
-                                      × {item.quantity_requested} {" "}
-                                      {inventory?.units?.name || ""}
-                                    </span>
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        startEditQty(item.pkid, item.quantity_requested);
-                                        // open detail view for convenience
-                                        setSelectedGroup(group);
-                                      }}
-                                      title="Edit quantity"
-                                      className="p-1 rounded hover:bg-white/10 text-[#4A89B0]"
-                                    >
-                                      <Edit3 className="w-4 h-4" />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {/* Detail View */}
-              <div className="lg:col-span-1">
-                {selectedGroup ? (
-                  <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 sticky top-24 max-h-[calc(100vh-8rem)] overflow-y-auto">
-                    <h3 className="text-xl font-bold text-gray-900 mb-4">
-                      Request Details
-                    </h3>
-                    <div className="space-y-4">
-                      <div>
-                        <label className="text-xs font-medium text-gray-500">
-                          Requested By
-                        </label>
-                        <div className="text-sm mt-1">
-                          {selectedGroup.requested_by}
-                        </div>
-                      </div>
-
-                      {/* Conditionally show Student Number or Phone Number */}
-                      {selectedGroup.requester_info && (
-                        <div>
-                          <label className="text-xs font-medium text-gray-500">
-                            {selectedGroup.requester_type === "student"
-                              ? "Student Number"
-                              : "Contact Number"}
-                          </label>
-                          <div className="text-sm mt-1">
-                            {selectedGroup.requester_info}
-                          </div>
-                        </div>
-                      )}
-
-                      <div>
-                        <label className="text-xs font-medium text-gray-500">
-                          Department / College
-                        </label>
-                        <div className="text-sm mt-1">
-                          {selectedGroup.department}
-                        </div>
-                      </div>
-                      <div>
-                        <label className="text-xs font-medium text-gray-500">
-                          Date Submitted
-                        </label>
-                        <div className="text-sm mt-1">
-                          {new Date(selectedGroup.created_at).toLocaleString()}
-                        </div>
-                      </div>
-
-                      {/* Items List */}
-                      <div>
-                        <label className="text-xs font-medium text-gray-500">
-                          Items Requested
-                        </label>
-                        <div className="mt-2 space-y-2">
-                          {selectedGroup.items.map((item, idx) => (
-                            <div
-                              key={item.pkid || idx}
-                              className="bg-gray-50 rounded-lg p-3"
-                            >
-                              <div className="flex items-center gap-2 flex-wrap justify-between">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-sm font-medium text-gray-900">
-                                    {(item as any).inventory?.description ||
-                                      "Unknown Item"}
-                                  </span>
-                                  <span className="bg-blue-100 text-blue-700 text-xs px-2 py-1 rounded font-medium">
-                                    # {item.item_no}
-                                  </span>
-                                </div>
-
-                                <div className="flex items-center gap-2">
-                                  {editQtys[item.pkid] !== undefined ? (
-                                    <div className="flex items-center gap-2">
-                                      <input
-                                        type="text"
-                                        inputMode="numeric"
-                                        value={editQtys[item.pkid]}
-                                        onChange={(e) =>
-                                          changeEditQty(item.pkid, e.target.value)
-                                        }
-                                        className="w-20 px-2 py-1 border border-gray-300 rounded text-sm text-center"
-                                      />
-                                      <button
-                                        onClick={() => saveEditedQty(item.pkid)}
-                                        disabled={isSavingQty[item.pkid]}
-                                        className="bg-green-100 text-green-700 px-2 py-1 rounded text-xs font-semibold"
-                                      >
-                                        <Check className="w-4 h-4" />
-                                      </button>
-                                      <button
-                                        onClick={() => setEditQtys((s) => { const c = { ...s }; delete c[item.pkid]; return c; })}
-                                        disabled={isSavingQty[item.pkid]}
-                                        className="bg-gray-100 text-gray-700 px-2 py-1 rounded text-xs font-semibold"
-                                      >
-                                        <X className="w-4 h-4" />
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <div className="flex items-center gap-2">
-                                      <span className="bg-green-100 text-green-700 text-xs px-2 py-1 rounded font-medium">
-                                        Qty: {item.quantity_requested} {" "}
-                                        {(item as any).inventory?.units?.name || ""}
-                                      </span>
-                                      <button
-                                        onClick={() => startEditQty(item.pkid, item.quantity_requested)}
-                                        className="p-1 rounded hover:bg-gray-100 text-[#4A89B0]"
-                                      >
-                                        <Edit3 className="w-4 h-4" />
-                                      </button>
-                                      {originalQtys[item.pkid] !== undefined && (
-                                        <button
-                                          onClick={() => revertEditedQty(item.pkid)}
-                                          disabled={isSavingQty[item.pkid]}
-                                          className="text-xs px-2 py-1 bg-yellow-100 text-yellow-800 rounded font-semibold"
-                                        >
-                                          Undo
-                                        </button>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-12 text-center sticky top-24">
-                    <Clock className="w-12 h-12 text-gray-400 mx-auto mb-4" />
-                    <p className="text-gray-600">
-                      Select a request to view details
-                    </p>
-                  </div>
-                )}
-              </div>
-            </div>
+            <select
+              className={`${inputCls} sm:w-40`}
+              value={sort}
+              onChange={(e) => setParam({ sort: e.target.value === "newest" ? null : e.target.value, page: null })}
+              aria-label="Sort"
+            >
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+            </select>
           </div>
         </div>
-      </main>
+      </Card>
+
+      {newArrivals > 0 && page > 1 && (
+        <button className="w-full mb-4 text-sm py-2 rounded-lg bg-blue-50 text-blue-800" onClick={() => setParam({ page: null })}>
+          {newArrivals} new request{newArrivals === 1 ? "" : "s"}. Go to the first page.
+        </button>
+      )}
+
+      {error && <div className="mb-4"><ErrorBox message={error} onRetry={load} /></div>}
+      {!rows ? (
+        <Loading />
+      ) : rows.length === 0 ? (
+        <Card><Empty>{query ? "No requests match your search." : `No ${status === "all" ? "" : status + " "}requests.`}</Empty></Card>
+      ) : (
+        <div className="space-y-4">
+          {rows.map((r) => (
+            <RequestCard
+              key={r.id}
+              r={r}
+              onApprove={() => setApproving(r)}
+              onReject={() => setRejecting(r)}
+              onCancel={() => setCancelling(r)}
+            />
+          ))}
+        </div>
+      )}
+
+      {rows && total > 0 && (
+        <div className="flex items-center justify-between mt-4 text-sm text-gray-600">
+          <span data-testid="inbox-range">{from}–{to} of {total}</span>
+          <div className="flex items-center gap-2">
+            <button className={btnSecondary} disabled={page <= 1} onClick={() => setParam({ page: page - 1 > 1 ? String(page - 1) : null })}>
+              <ChevronLeft className="w-4 h-4" /> Previous
+            </button>
+            <span>Page {page} of {pages}</span>
+            <button className={btnSecondary} disabled={page >= pages} onClick={() => setParam({ page: String(page + 1) })}>
+              Next <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {approving && <ApproveDialog request={approving} onClose={() => setApproving(null)} onDone={afterChange} />}
+      {rejecting && <RejectDialog request={rejecting} onClose={() => setRejecting(null)} onDone={afterChange} />}
+      {cancelling && <CancelDialog request={cancelling} onClose={() => setCancelling(null)} onDone={afterChange} />}
     </div>
+  );
+}
+
+function who(r: SupplyRequest) {
+  const bits = [r.requester_type === "student" ? "Student" : "Faculty / staff"];
+  if (r.student_no) bits.push(r.student_no);
+  if (r.college) bits.push(r.college);
+  if (r.department) bits.push(r.department);
+  if (r.contact_no) bits.push(r.contact_no);
+  return bits.join(" · ");
+}
+
+function RequestCard({ r, onApprove, onReject, onCancel }: {
+  r: SupplyRequest; onApprove: () => void; onReject: () => void; onCancel: () => void;
+}) {
+  const shortStock = r.status === "pending" && r.items.some((l) => l.qty_requested > l.on_hand);
+  return (
+    <Card className="overflow-hidden" >
+      <div className="px-5 py-4 flex flex-col md:flex-row md:items-start md:justify-between gap-3" data-testid={`request-${r.ref_no}`}>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="font-semibold text-gray-900">{r.requester_name}</h3>
+            <StatusBadge status={r.status} />
+            {r.is_backfill && <span className="text-xs px-2 py-0.5 rounded-full bg-purple-100 text-purple-800">Recorded later</span>}
+          </div>
+          <div className="text-sm text-gray-600 mt-0.5">{who(r)}</div>
+          <div className="text-xs text-gray-500 mt-1">
+            {r.ref_no} · {r.facility_code ?? "No section"} · requested {formatDateTime(r.requested_at)}
+            {r.reviewed_at && r.status !== "pending" && <> · {r.status} {formatDateTime(r.reviewed_at)}</>}
+          </div>
+          {r.reject_reason && <div className="text-sm text-red-700 mt-1">Reason: {r.reject_reason}</div>}
+          {r.cancel_reason && <div className="text-sm text-gray-700 mt-1">Reason: {r.cancel_reason}</div>}
+          {r.backfill_reason && <div className="text-sm text-purple-800 mt-1">Why recorded later: {r.backfill_reason}</div>}
+        </div>
+        {r.status === "pending" && (
+          <div className="flex flex-wrap gap-2 md:justify-end shrink-0">
+            <button className={btnPrimary} onClick={onApprove}><Check className="w-4 h-4" /> Approve &amp; issue</button>
+            <button className={btnSecondary} onClick={onReject}><XCircle className="w-4 h-4" /> Reject</button>
+            <button className={btnSecondary} onClick={onCancel} title="For requests nobody came back for"><Ban className="w-4 h-4" /> Cancel</button>
+          </div>
+        )}
+      </div>
+      <div className="overflow-x-auto border-t">
+        <table className="w-full text-sm">
+          <thead className="bg-gray-50 text-gray-600">
+            <tr>
+              <th className="text-left font-medium px-5 py-2">Item</th>
+              <th className="text-right font-medium px-3 py-2">Requested</th>
+              {r.status === "pending" ? (
+                <th className="text-right font-medium px-5 py-2">On hand</th>
+              ) : (
+                <th className="text-right font-medium px-5 py-2">Issued</th>
+              )}
+            </tr>
+          </thead>
+          <tbody className="divide-y">
+            {r.items.map((l) => (
+              <tr key={l.id}>
+                <td className="px-5 py-2">
+                  <span className="font-mono text-xs text-gray-500 mr-2">{l.item_code}</span>
+                  {l.description}
+                  {l.item_type === "borrowable" && <span className="ml-2 text-xs text-blue-700">(borrowed)</span>}
+                  {l.qty_reason && (
+                    <div className="text-xs text-gray-500">
+                      {QTY_REASON_LABEL[l.qty_reason]}{l.qty_note ? `: ${l.qty_note}` : ""}
+                    </div>
+                  )}
+                  {!l.qty_reason && l.qty_note && <div className="text-xs text-gray-500">{l.qty_note}</div>}
+                  {l.due_back && <div className="text-xs text-gray-500">Due back {formatDate(l.due_back)}</div>}
+                </td>
+                <td className="px-3 py-2 text-right whitespace-nowrap">{l.qty_requested} {l.unit_name ?? ""}</td>
+                {r.status === "pending" ? (
+                  <td className={`px-5 py-2 text-right ${l.on_hand < l.qty_requested ? "text-red-700 font-semibold" : "text-gray-700"}`}>{l.on_hand}</td>
+                ) : (
+                  <td className="px-5 py-2 text-right">{l.qty_approved ?? "–"}</td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {shortStock && (
+        <div className="px-5 py-2 text-xs bg-amber-50 text-amber-800 border-t">Some items have less on hand than requested. You can issue fewer.</div>
+      )}
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Approve & issue
+// ---------------------------------------------------------------------------
+interface LineDraft {
+  qty: string;
+  reason: QtyReason | "";
+  note: string;
+  due: string;
+}
+
+function ApproveDialog({ request, onClose, onDone }: { request: SupplyRequest; onClose: () => void; onDone: () => void }) {
+  const [lines, setLines] = useState<Record<string, LineDraft>>(() =>
+    Object.fromEntries(
+      request.items.map((l) => {
+        const canGive = Math.max(0, Math.min(l.qty_requested, l.on_hand));
+        return [l.id, {
+          qty: String(l.is_active ? canGive : 0),
+          reason: canGive < l.qty_requested && l.is_active ? "only_available" : "",
+          note: !l.is_active ? "Item is archived" : "",
+          due: "",
+        }];
+      }),
+    ),
+  );
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const set = (id: string, patch: Partial<LineDraft>) => setLines((s) => ({ ...s, [id]: { ...s[id], ...patch } }));
+
+  const problems = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const l of request.items) {
+      const d = lines[l.id];
+      const q = toInt(d.qty);
+      if (q === null || q < 0) out[l.id] = "Enter 0 or more.";
+      else if (q > l.on_hand) out[l.id] = `Only ${l.on_hand} on hand.`;
+      else if (q > l.qty_requested && !d.note.trim()) out[l.id] = "More than requested: type a reason in the note.";
+      else if (d.reason === "other" && !d.note.trim()) out[l.id] = "Type a note for Other.";
+    }
+    return out;
+  }, [lines, request.items]);
+
+  const totalToIssue = request.items.reduce((s, l) => s + Math.max(0, toInt(lines[l.id].qty) ?? 0), 0);
+  const valid = Object.keys(problems).length === 0 && totalToIssue > 0;
+
+  const submit = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.approveAndIssue(
+        request.id,
+        request.items.map((l) => {
+          const d = lines[l.id];
+          const q = toInt(d.qty) ?? 0;
+          return {
+            request_item_id: l.id,
+            qty_approved: q,
+            qty_reason: q !== l.qty_requested && d.reason ? d.reason : null,
+            qty_note: d.note.trim() || null,
+            due_back: l.item_type === "borrowable" && q > 0 && d.due ? d.due : null,
+          };
+        }),
+      );
+      toast.success(`${request.ref_no} issued. Stock updated.`);
+      onDone();
+      onClose();
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`Approve & issue ${request.ref_no}`}
+      onClose={onClose}
+      wide
+      footer={
+        <>
+          <button className={btnSecondary} onClick={onClose} disabled={busy}>Back</button>
+          <button className={btnPrimary} onClick={submit} disabled={!valid || busy}>
+            <Check className="w-4 h-4" /> {busy ? "Issuing…" : `Issue ${totalToIssue}`}
+          </button>
+        </>
+      }
+    >
+      <p className="text-sm text-gray-600 mb-4">
+        For <strong>{request.requester_name}</strong>. Set how many to hand over for each item (0 leaves it out). Stock is
+        deducted as soon as you issue.
+      </p>
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <div className="space-y-3">
+        {request.items.map((l) => {
+          const d = lines[l.id];
+          const q = toInt(d.qty);
+          const changed = q !== null && q !== l.qty_requested;
+          return (
+            <div key={l.id} className="border rounded-lg p-3" data-testid={`approve-line-${l.item_code}`}>
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <span className="font-mono text-xs text-gray-500 mr-2">{l.item_code}</span>
+                  <span className="font-medium">{l.description}</span>
+                  {l.item_type === "borrowable" && <span className="ml-2 text-xs text-blue-700">borrowed, comes back</span>}
+                  {!l.is_active && <span className="ml-2 text-xs text-red-700">archived</span>}
+                </div>
+                <div className="text-sm text-gray-600">
+                  Requested <strong>{l.qty_requested}</strong> · On hand <strong className={l.on_hand < l.qty_requested ? "text-red-700" : ""}>{l.on_hand}</strong> {l.unit_name ?? ""}
+                </div>
+              </div>
+              <div className="grid sm:grid-cols-4 gap-3 mt-3">
+                <Field label="Issue">
+                  <input
+                    className={inputCls}
+                    inputMode="numeric"
+                    value={d.qty}
+                    onChange={(e) => set(l.id, { qty: e.target.value.replace(/[^\d]/g, "") })}
+                    aria-label={`Quantity to issue for ${l.item_code}`}
+                  />
+                </Field>
+                {changed && (
+                  <Field label="Why a different amount">
+                    <select className={inputCls} value={d.reason} onChange={(e) => set(l.id, { reason: e.target.value as QtyReason | "" })}>
+                      <option value="">No reason given</option>
+                      {(Object.keys(QTY_REASON_LABEL) as QtyReason[]).map((k) => (
+                        <option key={k} value={k}>{QTY_REASON_LABEL[k]}</option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+                {(changed || d.note) && (
+                  <Field label="Note">
+                    <input className={inputCls} value={d.note} onChange={(e) => set(l.id, { note: e.target.value })} />
+                  </Field>
+                )}
+                {l.item_type === "borrowable" && (q ?? 0) > 0 && (
+                  <Field label="Due back (optional)">
+                    <input type="date" min={manilaToday()} className={inputCls} value={d.due} onChange={(e) => set(l.id, { due: e.target.value })} />
+                  </Field>
+                )}
+              </div>
+              {problems[l.id] && <div className="text-xs text-red-700 mt-2">{problems[l.id]}</div>}
+            </div>
+          );
+        })}
+      </div>
+      {totalToIssue === 0 && <p className="text-sm text-amber-800 mt-3">Nothing to issue. Use Reject instead.</p>}
+    </Modal>
+  );
+}
+
+function RejectDialog({ request, onClose, onDone }: { request: SupplyRequest; onClose: () => void; onDone: () => void }) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const submit = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.rejectRequest(request.id, reason.trim());
+      toast.success(`${request.ref_no} rejected.`);
+      onDone();
+      onClose();
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title={`Reject ${request.ref_no}`}
+      onClose={onClose}
+      footer={
+        <>
+          <button className={btnSecondary} onClick={onClose} disabled={busy}>Back</button>
+          <button className={btnDanger} onClick={submit} disabled={busy || !reason.trim()}>{busy ? "Rejecting…" : "Reject request"}</button>
+        </>
+      }
+    >
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <Field label="Reason (required)" hint="Kept with the request so anyone can see why later.">
+        <textarea className={inputCls} rows={3} value={reason} onChange={(e) => setReason(e.target.value)} autoFocus />
+      </Field>
+    </Modal>
+  );
+}
+
+function CancelDialog({ request, onClose, onDone }: { request: SupplyRequest; onClose: () => void; onDone: () => void }) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const submit = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.cancelRequest(request.id, reason.trim() || null);
+      toast.success(`${request.ref_no} cancelled.`);
+      onDone();
+      onClose();
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      title={`Cancel ${request.ref_no}`}
+      onClose={onClose}
+      footer={
+        <>
+          <button className={btnSecondary} onClick={onClose} disabled={busy}>Back</button>
+          <button className={btnDanger} onClick={submit} disabled={busy}>{busy ? "Cancelling…" : "Cancel request"}</button>
+        </>
+      }
+    >
+      <p className="text-sm text-gray-600 mb-3">For a request nobody came back for. No stock moves.</p>
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <Field label="Reason (optional)">
+        <input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} />
+      </Field>
+    </Modal>
   );
 }

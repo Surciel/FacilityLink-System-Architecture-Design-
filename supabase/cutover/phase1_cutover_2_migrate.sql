@@ -96,6 +96,17 @@ select m.item_id, i.item_no, i.description, m.facility_id, i.unit_id, i.item_typ
 from public.inventory i
 join cutover_item_map m on m.item_no = i.item_no;
 
+-- Office staff may request these (was OFFICE_ALLOWED_ITEMS in the request
+-- page). The column comes from the Phase 2 migration.
+do $$
+begin
+  if exists (select 1 from information_schema.columns
+             where table_schema = 'public' and table_name = 'items' and column_name = 'office_staff_may_request') then
+    execute $q$update public.items set office_staff_may_request = true
+               where item_code in ('JMS134','JMS145','JMS059','JMS012','JMS087','JMS021','JMS010','JMS063A')$q$;
+  end if;
+end $$;
+
 -- Requests -----------------------------------------------------------------
 create temp table cutover_groups on commit drop as
 select

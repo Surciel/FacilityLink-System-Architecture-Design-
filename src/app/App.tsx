@@ -3,35 +3,31 @@ import { RouterProvider, createBrowserRouter } from "react-router";
 import { Toaster, toast, useSonner } from "sonner";
 import { UserRequestPage } from "./pages/UserRequestPage";
 import { AdminLogin } from "./pages/AdminLogin";
+import { AdminLayout } from "./pages/AdminLayout";
 import { Dashboard } from "./pages/Dashboard";
 import { InboxPage } from "./pages/InboxPage";
 import { InventoryPage } from "./pages/InventoryPage";
+import { LoansPage } from "./pages/LoansPage";
+import { PastRequestPage } from "./pages/PastRequestPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { AnalyticsPage } from "./pages/AnalyticsPage";
 
 const router = createBrowserRouter([
+  { path: "/", Component: UserRequestPage },
+  { path: "/admin/login", Component: AdminLogin },
   {
-    path: "/",
-    Component: UserRequestPage,
-  },
-  {
-    path: "/admin/login",
-    Component: AdminLogin,
-  },
-  {
+    // Every admin screen sits inside AdminLayout, which checks is_admin() once.
     path: "/admin",
-    Component: Dashboard,
-  },
-  {
-    path: "/admin/inbox",
-    Component: InboxPage,
-  },
-  {
-    path: "/admin/inventory",
-    Component: InventoryPage,
-  },
-  {
-    path: "/admin/analytics",
-    Component: AnalyticsPage,
+    Component: AdminLayout,
+    children: [
+      { index: true, Component: Dashboard },
+      { path: "inbox", Component: InboxPage },
+      { path: "inventory", Component: InventoryPage },
+      { path: "loans", Component: LoansPage },
+      { path: "past-request", Component: PastRequestPage },
+      { path: "analytics", Component: AnalyticsPage },
+      { path: "settings", Component: SettingsPage },
+    ],
   },
 ]);
 

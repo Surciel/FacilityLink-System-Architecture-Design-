@@ -27,9 +27,10 @@ A full integrity assessment was done before adding new features. **No applicatio
 |---|---|
 | Assessment and roadmap doc | Done; committed |
 | This handoff doc | Done; committed |
-| Code changes | Phase 0 only: the Inbox quantity edit and Undo now go through `adjust_request_quantity` with no client fallback |
+| Code changes | Phase 2: the request page, sign-in and every admin screen except Analytics use the Phase 1 ledger through database functions only. New screens: Lent out, Record past request, Settings. |
 | Phase 0 | **Prepared, not applied (2026-11-30).** Migrations in `supabase/migrations/`, tested locally; see [PHASE_0_SECURITY_FIXES.md](PHASE_0_SECURITY_FIXES.md). The Supabase project is reachable again. |
 | Phase 1 | **Prepared, not applied (2026-11-30).** Ledger, approve_and_issue, archive, loans and the cutover script, tested locally; see [PHASE_1_STOCK_LEDGER.md](PHASE_1_STOCK_LEDGER.md). Cutover runs on the day the Phase 2 screens go live. |
+| Phase 2 | **Prepared, not applied or deployed (2026-11-30).** App screens on the ledger, Settings, shared admin layout; tested with SQL checks and 30 end-to-end browser checks on a local copy; see [PHASE_2_APP_SCREENS.md](PHASE_2_APP_SCREENS.md). Analytics still reads the old tables until Phase 3. |
 | Branch `checkpoint/power-outage-backfill-prechange` | Unmerged. **Do not merge as it is** (assessment section 8). |
 
 ### Waiting on
@@ -38,7 +39,7 @@ A full integrity assessment was done before adding new features. **No applicatio
 |---|---|---|
 | Reopen or restore the Supabase project, and share the new URL and key if they changed | team colleague | Phase 0 |
 | How borrowable loans appear on SSMI and RIS (D6) | GSO | Phase 3 only |
-| PLM's real office list (the current one is placeholders) | GSO | nothing (it goes into Settings later) |
+| PLM's real office list (the current one is placeholders) | GSO | nothing (edit it in Settings) |
 | Can campus Wi-Fi devices reach each other? Can the server get a fixed IP? | campus IT | campus server setup |
 | Which machine will be the always-on server | team | campus server setup |
 
@@ -95,21 +96,29 @@ If the current version is used for real before the fix, tell admins:
 
 - **`.env` has Windows line endings.** When sourcing it in bash, strip `\r`: `tr -d '\r' < .env`. Otherwise URLs come out broken.
 - **The Supabase URL in `.env` didn't resolve in DNS** on 2026-11-29, while supabase.com itself loaded fine. So the project is paused, deleted, or `.env` points to an old one.
-- **Build:** `npx vite build` works and takes about 2 minutes. The main bundle is about 1.5 MB. There is **no `tsconfig.json`**, so nothing type-checks the code.
+- **Build:** `npx vite build` works and takes about 2 minutes. The main bundle is about 1.5 MB. `tsconfig.json` type-checks the Phase 2 screens only (`npx tsc -p tsconfig.json`); Analytics and the ui kit aren't listed yet.
 - **`dist/` is committed.** A build changes tracked files, so build into another folder (`--outDir`) when you only want to test.
-- **The router lives in [App.tsx](../src/app/App.tsx).** [routes.ts](../src/app/routes.ts) is dead code and imports a missing `AdminLayout`.
-- **On the campus LAN over plain HTTP, request submission breaks.** `crypto.randomUUID()` ([UserRequestPage.tsx:584](../src/app/pages/UserRequestPage.tsx#L584)) only exists on HTTPS or localhost. Use HTTPS, or generate IDs in the database, which Phase 1 does.
-- **Each admin page has its own copy of the auth check, sidebar and logout.** Fix them in one shared place (C11), not four times.
+- **The router lives in [App.tsx](../src/app/App.tsx).** Admin screens are children of `AdminLayout`, which does the one admin check.
+- **Plain HTTP on the campus LAN:** fixed in Phase 2. The request page no longer calls `crypto.randomUUID()`; the database makes the ids.
+- **Admin screens share one layout and guard** ([AdminLayout.tsx](../src/app/pages/AdminLayout.tsx)) since Phase 2. Analytics still has its own data code on the old tables.
+- **All screen data goes through [src/lib/api.ts](../src/lib/api.ts)**, one typed wrapper per database function.
 - **Facility is encoded in the item code prefix** (`JMS…` vs `GYM-S-…`), and filters are string matches.
 
 ## Code map
 
-| File | What it does | Hotspots |
+*Updated for Phase 2. Line numbers for Analytics are approximate after its layout was removed.*
+
+| File | What it does | Notes |
 |---|---|---|
-| [UserRequestPage.tsx](../src/app/pages/UserRequestPage.tsx) | Public request form | submit at [:519-620](../src/app/pages/UserRequestPage.tsx#L519-L620), hardcoded `OFFICE_ALLOWED_ITEMS` at [:63](../src/app/pages/UserRequestPage.tsx#L63) |
-| [InboxPage.tsx](../src/app/pages/InboxPage.tsx) | Approve, reject, edit quantities | approve at [:301-349](../src/app/pages/InboxPage.tsx#L301-L349), quantity edit and undo at [:381-553](../src/app/pages/InboxPage.tsx#L381-L553), 500-row limit at [:252-260](../src/app/pages/InboxPage.tsx#L252-L260) |
-| [InventoryPage.tsx](../src/app/pages/InventoryPage.tsx) | Items, units, restock, adjust, delete | edit and rename at [:394-579](../src/app/pages/InventoryPage.tsx#L394-L579), delete at [:582-613](../src/app/pages/InventoryPage.tsx#L582-L613), restock at [:628-683](../src/app/pages/InventoryPage.tsx#L628-L683) |
-| [AnalyticsPage.tsx](../src/app/pages/AnalyticsPage.tsx) | Charts, forecasting, PDFs (3,262 lines) | snapshot at [:1416-1460](../src/app/pages/AnalyticsPage.tsx#L1416-L1460), SSMI at [:1463](../src/app/pages/AnalyticsPage.tsx#L1463), RIS at [:1751](../src/app/pages/AnalyticsPage.tsx#L1751) |
-| [Dashboard.tsx](../src/app/pages/Dashboard.tsx) | Summary cards, realtime | "Completed today" counts every request created today, whatever its status ([:251-264](../src/app/pages/Dashboard.tsx#L251-L264)) |
-| [AdminLogin.tsx](../src/app/pages/AdminLogin.tsx) | Supabase Auth, then a `profiles.access_role` check | stores the role in localStorage |
+| [api.ts](../src/lib/api.ts) | Every database call: one typed wrapper per function, types, date helpers | the only place that calls `supabase.rpc` |
+| [AdminLayout.tsx](../src/app/pages/AdminLayout.tsx) | Header, sidebar, admin guard (`is_admin()`), pending badge | wraps all `/admin/*` routes |
+| [UserRequestPage.tsx](../src/app/pages/UserRequestPage.tsx) | Public request form | items from `list_requestable_items`, submit via `submit_request` |
+| [InboxPage.tsx](../src/app/pages/InboxPage.tsx) | Requests, approve & issue, reject, cancel | server paging; realtime on `supply_requests` |
+| [InventoryPage.tsx](../src/app/pages/InventoryPage.tsx) | Items, deliveries, adjustments, counts, history, archive | `save_item` for edits |
+| [LoansPage.tsx](../src/app/pages/LoansPage.tsx) | Lent-out list and returns | `open_loans` via `admin_list_open_loans` |
+| [PastRequestPage.tsx](../src/app/pages/PastRequestPage.tsx) | Record past request (outages) | `record_past_request` |
+| [SettingsPage.tsx](../src/app/pages/SettingsPage.tsx) | Settings (C15) | `admin_update_setting` |
+| [Dashboard.tsx](../src/app/pages/Dashboard.tsx) | Summary | `admin_dashboard` |
+| [AdminLogin.tsx](../src/app/pages/AdminLogin.tsx) | Supabase Auth, then `is_admin()` | nothing stored in localStorage |
+| [AnalyticsPage.tsx](../src/app/pages/AnalyticsPage.tsx) | Charts, forecasting, PDFs | **still on the old tables** (Phase 3) |
 | [forecastUtils.ts](../src/lib/forecastUtils.ts) | Regression helpers for Analytics | none |

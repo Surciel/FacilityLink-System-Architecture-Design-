@@ -13,10 +13,11 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useNavigate } from "react-router";
-import { supabase } from "../../supabaseClient";
+import { api, errorMessage, type FormOptions, type RequestableItem } from "../../lib/api";
 
 interface RequestItem {
-  id: string;
+  id: string; // item code, as shown
+  itemId?: string; // the item's uuid once one is picked
   itemDescription: string;
   unitOfMeasure: string;
   quantity: number;
@@ -60,16 +61,15 @@ export function UserRequestPage() {
     department: "",
   });
 
-  const OFFICE_ALLOWED_ITEMS = [
-    "JMS134",
-    "JMS145",
-    "JMS059",
-    "JMS012",
-    "JMS087",
-    "JMS021",
-    "JMS010",
-    "JMS063A",
-  ];
+  // College and office lists come from Settings (C15).
+  const [formOptions, setFormOptions] = useState<FormOptions | null>(null);
+  const [refNo, setRefNo] = useState<string | null>(null);
+  useEffect(() => {
+    api
+      .formOptions()
+      .then(setFormOptions)
+      .catch((e) => toast.error(errorMessage(e)));
+  }, []);
 
   const [items, setItems] = useState<RequestItem[]>([
     {
@@ -84,7 +84,7 @@ export function UserRequestPage() {
   ]);
 
   // State for available inventory items
-  const [availableItems, setAvailableItems] = useState<any[]>([]);
+  const [availableItems, setAvailableItems] = useState<RequestableItem[]>([]);
   const [loadingItems, setLoadingItems] = useState(false);
   const [activeDropdown, setActiveDropdown] = useState<{
     type: "id" | "description";
@@ -163,35 +163,15 @@ export function UserRequestPage() {
 
     setLoadingItems(true);
     try {
-      const facilityPrefix =
-        personalInfo.userType === "faculty" ? "JMS" : "GYM-S";
-
-      // 1. Build the base query
-      let query = supabase
-        .from("inventory")
-        .select("item_no, description, unit_id, units(name), remaining_stock")
-        .ilike("item_no", `${facilityPrefix}%`)
-        .order("item_no", { ascending: true });
-
-      // 2. Apply the Office Filter only for non-utility faculty.
-      if (
-        personalInfo.userType === "faculty" &&
-        personalInfo.department &&
-        personalInfo.department !== "Utility worker"
-      ) {
-        query = query.in("item_no", OFFICE_ALLOWED_ITEMS);
-      }
-
-      const { data, error } = await query;
-
-      if (error) {
-        console.error("Error fetching inventory:", error);
-        return;
-      }
-
-      setAvailableItems(data || []);
+      // The database decides which items this requester may ask for
+      // (section by requester type, office-staff items by department).
+      const data = await api.requestableItems(
+        personalInfo.userType,
+        personalInfo.userType === "faculty" ? personalInfo.department : null,
+      );
+      setAvailableItems(data);
     } catch (error) {
-      console.error("Error fetching inventory:", error);
+      toast.error(errorMessage(error));
     } finally {
       setLoadingItems(false);
     }
@@ -218,42 +198,20 @@ export function UserRequestPage() {
     }
   };
 
+  // Suggestions: filter the items already loaded for this requester.
   const lookupInventoryItem = async (
     searchValue: string,
     searchBy: "id" | "description",
   ) => {
-    if (!searchValue.trim()) return null;
-
-    const facilityPrefix =
-      personalInfo.userType === "faculty" ? "JMS" : "GYM-S";
-
-    const separator = personalInfo.userType === "faculty" ? "" : "-";
-    const searchTerm =
-      searchBy === "id"
-        ? `${facilityPrefix}${separator}${searchValue}`
-        : searchValue;
-
-    // 1. Build the base query
-    let query = supabase
-      .from("inventory")
-      .select("item_no, description, unit_id, units(name)")
-      .ilike(searchBy === "id" ? "item_no" : "description", `%${searchTerm}%`)
-      .ilike("item_no", `${facilityPrefix}%`)
-      .limit(10);
-
-    // 2. Apply the Office Filter only for non-utility faculty.
-    if (
-      personalInfo.userType === "faculty" &&
-      personalInfo.department &&
-      personalInfo.department !== "Utility worker"
-    ) {
-      query = query.in("item_no", OFFICE_ALLOWED_ITEMS);
-    }
-
-    const { data, error } = await query;
-
-    if (error || !data) return null;
-    return data;
+    const q = searchValue.trim().toLowerCase();
+    if (!q) return null;
+    return availableItems
+      .filter((i) =>
+        (searchBy === "id" ? i.item_code : i.description)
+          .toLowerCase()
+          .includes(q),
+      )
+      .slice(0, 10);
   };
 
   const handleItemChange = (
@@ -269,6 +227,7 @@ export function UserRequestPage() {
             ? {
                 ...item,
                 id: "",
+                itemId: undefined,
                 itemDescription: "",
                 unitOfMeasure: "",
                 quantity: 1,
@@ -323,6 +282,7 @@ export function UserRequestPage() {
           updatedItem = {
             ...updatedItem,
             id: field === "id" ? (value as string) : "",
+            itemId: undefined,
             itemDescription:
               field === "itemDescription" ? (value as string) : "",
             unitOfMeasure: "",
@@ -352,7 +312,7 @@ export function UserRequestPage() {
         (async () => {
           if (value.trim()) {
             const results = await lookupInventoryItem(
-              field === "id" ? value.replace(/^(JMS|GYM-S)(-)?/, "") : value,
+              value,
               field === "id" ? "id" : "description",
             );
 
@@ -363,7 +323,7 @@ export function UserRequestPage() {
                       ...item,
                       suggestions: results
                         ? results.map((r) =>
-                            field === "id" ? r.item_no : r.description,
+                            field === "id" ? r.item_code : r.description,
                           )
                         : [],
                       showSuggestions: !!(results && results.length > 0),
@@ -392,48 +352,28 @@ export function UserRequestPage() {
     }
   };
 
-  const selectSuggestion = async (
-    itemIndex: number,
-    suggestion: string,
-    searchBy: "id" | "description",
-  ) => {
-    // Build the query based on which field was searched
-    let query = supabase
-      .from("inventory")
-      .select("item_no, description, unit_id, units(name), remaining_stock");
-
-    if (searchBy === "id") {
-      query = query.eq("item_no", suggestion);
-    } else {
-      query = query.eq("description", suggestion);
-    }
-
-    // Ensure facility filtering
-    const facilityPrefix =
-      personalInfo.userType === "faculty" ? "JMS" : "GYM-S";
-    query = query.ilike("item_no", `${facilityPrefix}%`);
-
-    const { data, error } = await query
-      .select(
-        "item_no, description, unit_id, units!inner(name), remaining_stock",
-      )
-      .single();
-
-    if (error || !data) return;
-
-    if (data.remaining_stock <= 0) {
-      toast.error("Selected item is currently unavailable (out of stock).");
+  const pickItem = (itemIndex: number, picked: RequestableItem | undefined) => {
+    if (!picked) return;
+    if (picked.on_hand <= 0) {
+      toast.error(
+        "Selected item is currently unavailable (out of stock). Please choose another item.",
+      );
       return;
     }
-
-    setItems(
-      items.map((item, idx) =>
+    if (items.some((it, idx) => idx !== itemIndex && it.itemId === picked.id)) {
+      toast.error("That item is already in your list.");
+      return;
+    }
+    setItems((prev) =>
+      prev.map((item, idx) =>
         idx === itemIndex
           ? {
               ...item,
-              id: data.item_no,
-              itemDescription: data.description,
-              unitOfMeasure: (data.units as any)?.name || "",
+              id: picked.item_code,
+              itemId: picked.id,
+              itemDescription: picked.description,
+              unitOfMeasure: picked.unit_name || "",
+              quantity: 1,
               suggestions: [],
               showSuggestions: false,
               suggestionsFor: undefined,
@@ -443,42 +383,24 @@ export function UserRequestPage() {
     );
   };
 
-  const selectFromDropdown = (itemIndex: number, selectedItemNo: string) => {
-    const selectedItem = availableItems.find(
-      (item) => item.item_no === selectedItemNo,
-    );
-    if (!selectedItem) return;
-
-    if (selectedItem.remaining_stock <= 0) {
-      toast.error(
-        "Selected item is currently unavailable (out of stock). Please choose another item.",
-      );
-      return;
-    }
-
-    console.log("Selected item:", selectedItem);
-    console.log(
-      "Unit name from selected item:",
-      (selectedItem.units as any)?.name,
-    );
-
-    setItems(
-      items.map((item, idx) =>
-        idx === itemIndex
-          ? {
-              ...item,
-              id: selectedItem.item_no,
-              itemDescription: selectedItem.description,
-              unitOfMeasure: (selectedItem.units as any)?.name || "",
-              quantity: 1,
-              suggestions: [],
-              showSuggestions: false,
-              suggestionsFor: undefined,
-            }
-          : item,
+  const selectSuggestion = (
+    itemIndex: number,
+    suggestion: string,
+    searchBy: "id" | "description",
+  ) => {
+    pickItem(
+      itemIndex,
+      availableItems.find((i) =>
+        searchBy === "id" ? i.item_code === suggestion : i.description === suggestion,
       ),
     );
+  };
 
+  const selectFromDropdown = (itemIndex: number, selectedCode: string) => {
+    pickItem(
+      itemIndex,
+      availableItems.find((i) => i.item_code === selectedCode),
+    );
     setActiveDropdown(null);
   };
 
@@ -504,13 +426,18 @@ export function UserRequestPage() {
   const validateStep2 = () => {
     const hasEmptyItems = items.some(
       (item) =>
-        !item.id ||
+        !item.itemId ||
         !item.itemDescription ||
         !item.unitOfMeasure ||
         item.quantity < 1,
     );
     if (hasEmptyItems) {
       toast.error("Please fill in all item details and select a quantity");
+      return false;
+    }
+    const ids = items.map((item) => item.itemId);
+    if (new Set(ids).size !== ids.length) {
+      toast.error("The same item is listed twice. Combine them into one line.");
       return false;
     }
     return true;
@@ -520,102 +447,41 @@ export function UserRequestPage() {
     setSubmitting(true);
 
     try {
-      const department =
-        personalInfo.userType === "faculty"
-          ? personalInfo.department
-          : personalInfo.college;
-      const facilityPrefix =
-        personalInfo.userType === "faculty" ? "JMS" : "GYM-S";
-
-      // 1. MEMORY OPTIMIZATION: Fetch all required inventory items in a SINGLE query.
-      const itemIds = items.map((item) => item.id);
-      const { data: inventoryItems, error: fetchError } = await supabase
-        .from("inventory")
-        .select("item_no, description, unit_id, units(name), remaining_stock")
-        .in("item_no", itemIds)
-        .ilike("item_no", `${facilityPrefix}%`);
-
-      if (fetchError || !inventoryItems) {
-        toast.error("Error verifying items with the database.");
-        setSubmitting(false);
-        return;
-      }
-
-      // 2. Validate items locally using the fetched array
-      const validatedItems = [];
+      // Friendly check before sending; the database checks everything again.
       for (const item of items) {
-        if (
-          personalInfo.userType === "faculty" &&
-          personalInfo.department !== "Utility worker" &&
-          !OFFICE_ALLOWED_ITEMS.includes(item.id)
-        ) {
+        const inv = availableItems.find((i) => i.id === item.itemId);
+        if (!inv) {
+          toast.error(`Item "${item.id}" is not available to you.`);
+          return;
+        }
+        if (inv.on_hand < item.quantity) {
           toast.error(
-            `Item ID "${item.id}" is restricted to utility personnel only.`,
+            `Requested quantity for "${inv.description}" exceeds available stock (${inv.on_hand}).`,
           );
-          setSubmitting(false);
           return;
         }
-
-        const invItem = inventoryItems.find((i) => i.item_no === item.id);
-
-        if (!invItem) {
-          toast.error(`Item ID "${item.id}" not found or not available.`);
-          setSubmitting(false);
-          return;
-        }
-        // Prevent requests that exceed current remaining stock
-        if (
-          typeof invItem.remaining_stock === "number" &&
-          invItem.remaining_stock < item.quantity
-        ) {
-          const desc = (invItem as any).description || item.id;
-          toast.error(
-            `Requested quantity for "${desc}" exceeds available stock (${invItem.remaining_stock}).`,
-          );
-          setSubmitting(false);
-          return;
-        }
-        validatedItems.push({
-          ...item,
-          inventoryDescription: invItem.description,
-        });
       }
 
-      const requestGroupId = crypto.randomUUID();
-      const phTime = new Date(
-        new Date().toLocaleString("en-US", { timeZone: "Asia/Manila" }),
-      );
+      const result = await api.submitRequest({
+        requester_name: personalInfo.fullName.trim(),
+        requester_type: personalInfo.userType as "student" | "faculty",
+        items: items.map((item) => ({ item_id: item.itemId!, qty: item.quantity })),
+        student_no:
+          personalInfo.userType === "student" ? personalInfo.studentNumber : null,
+        contact_no:
+          personalInfo.userType === "faculty" ? personalInfo.facultyId.trim() : null,
+        college: personalInfo.userType === "student" ? personalInfo.college : null,
+        department:
+          personalInfo.userType === "faculty" ? personalInfo.department : null,
+      });
 
-      // 3. Insert into requests table WITH 'pending' status
-      const requestsToInsert = validatedItems.map((item) => ({
-        item_no: item.id,
-        quantity_requested: item.quantity,
-        requested_by: personalInfo.fullName,
-        requester_type: personalInfo.userType,
-        requester_info:
-          personalInfo.userType === "student"
-            ? personalInfo.studentNumber
-            : personalInfo.facultyId,
-        department: department,
-        request_group_id: requestGroupId,
-        created_at: phTime.toISOString(),
-        status: "pending",
-      }));
-
-      const { error: requestsInsertError } = await supabase
-        .from("requests")
-        .insert(requestsToInsert);
-
-      if (requestsInsertError) {
-        toast.error("Failed to submit request.");
-        setSubmitting(false);
-        return;
-      }
-
+      setRefNo(result?.ref_no ?? null);
       toast.success("Request submitted and is pending review!");
       setCurrentStep(3);
     } catch (error) {
-      toast.error("Something went wrong. Please try again.");
+      toast.error(errorMessage(error));
+      // Stock may have changed since the list was loaded
+      fetchAvailableItems();
     } finally {
       setSubmitting(false);
     }
@@ -915,27 +781,11 @@ export function UserRequestPage() {
                       <option value="" disabled hidden>
                         Select college
                       </option>
-                      <option value="College of Engineering">
-                        College of Engineering
-                      </option>
-                      <option value="College of Science">
-                        College of Science
-                      </option>
-                      <option value="College of Humanities and Social Science">
-                        College of Humanities and Social Science
-                      </option>
-                      <option value="College of Business Administration">
-                        College of Business Administration
-                      </option>
-                      <option value="College of Education">
-                        College of Education
-                      </option>
-                      <option value="College of Nursing">
-                        College of Nursing
-                      </option>
-                      <option value="College of Information Systems and Technology Management">
-                        College of Information Systems and Technology Management
-                      </option>
+                      {(formOptions?.colleges ?? []).map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 )}
@@ -959,32 +809,21 @@ export function UserRequestPage() {
                         Select department
                       </option>
                       <optgroup label="-- Office --">
-                        <option value="IT Department">IT Department</option>
-                        <option value="HR Department">HR Department</option>
-                        <option value="Finance Department">
-                          Finance Department
-                        </option>
-                        <option value="Operations Department">
-                          Operations Department
-                        </option>
-                        <option value="Marketing Department">
-                          Marketing Department
-                        </option>
-                        <option value="Academic Affairs">
-                          Academic Affairs
-                        </option>
-                        <option value="Administration">Administration</option>
-                        <option value="Library Services">
-                          Library Services
-                        </option>
-                        <option value="Student Affairs">Student Affairs</option>
-                        <option value="Research and Development">
-                          Research and Development
-                        </option>
+                        {(formOptions?.offices ?? []).map((d) => (
+                          <option key={d} value={d}>
+                            {d}
+                          </option>
+                        ))}
                       </optgroup>
-                      <optgroup label="-- Utility --">
-                        <option value="Utility worker">Utility worker</option>
-                      </optgroup>
+                      {(formOptions?.full_access_departments ?? []).length > 0 && (
+                        <optgroup label="-- Utility --">
+                          {(formOptions?.full_access_departments ?? []).map((d) => (
+                            <option key={d} value={d}>
+                              {d}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                     </select>
                   </div>
                 )}
@@ -1045,41 +884,23 @@ export function UserRequestPage() {
                         <td className="py-3 px-4">
                           <div className="relative">
                             <div className="flex items-center gap-2">
-                              <div className="relative flex gap-0">
-                                <div className="w-20 bg-gray-200 border border-green-300 rounded-l flex items-center justify-center font-medium text-gray-700 text-sm">
-                                  {personalInfo.userType === "faculty"
-                                    ? "JMS"
-                                    : "GYM-S"}
-                                </div>
-                                <input
-                                  type="text"
-                                  value={item.id.replace(
-                                    /^(JMS|GYM-S)(-)?/,
-                                    "",
-                                  )}
-                                  onChange={(e) => {
-                                    const facilityPrefix =
-                                      personalInfo.userType === "faculty"
-                                        ? "JMS"
-                                        : "GYM-S";
-                                    const numericOnly = e.target.value
-                                      .replace(/\D/g, "")
-                                      .slice(0, 3);
-                                    const separator =
-                                      personalInfo.userType === "faculty"
-                                        ? ""
-                                        : "-";
-                                    handleItemChange(
-                                      index,
-                                      "id",
-                                      facilityPrefix + separator + numericOnly,
-                                    );
-                                  }}
-                                  maxLength={3}
-                                  className="w-16 px-2 py-2 bg-green-100 border border-green-300 rounded-r focus:ring-2 focus:ring-indigo-600 focus:border-transparent outline-none text-sm"
-                                  placeholder="000"
-                                />
-                              </div>
+                              <input
+                                type="text"
+                                value={item.id}
+                                onChange={(e) =>
+                                  handleItemChange(
+                                    index,
+                                    "id",
+                                    e.target.value
+                                      .toUpperCase()
+                                      .replace(/[^A-Z0-9-]/g, "")
+                                      .slice(0, 20),
+                                  )
+                                }
+                                className="w-28 px-2 py-2 bg-green-100 border border-green-300 rounded focus:ring-2 focus:ring-indigo-600 focus:border-transparent outline-none text-sm font-mono"
+                                placeholder="Code"
+                                aria-label={`Item code ${index + 1}`}
+                              />
                               <button
                                 type="button"
                                 onClick={(e) =>
@@ -1111,44 +932,44 @@ export function UserRequestPage() {
                                   {availableItems
                                     .filter(
                                       (invItem) =>
-                                        items[index].id === invItem.item_no ||
+                                        items[index].itemId === invItem.id ||
                                         !items.some(
                                           (item, idx) =>
                                             idx !== index &&
-                                            item.id === invItem.item_no,
+                                            item.itemId === invItem.id,
                                         ),
                                     )
                                     .map((invItem) => (
                                       <button
-                                        key={invItem.item_no}
+                                        key={invItem.item_code}
                                         type="button"
                                         onClick={() =>
                                           selectFromDropdown(
                                             index,
-                                            invItem.item_no,
+                                            invItem.item_code,
                                           )
                                         }
-                                        disabled={invItem.remaining_stock <= 0}
+                                        disabled={invItem.on_hand <= 0}
                                         className={`w-full text-left px-4 py-2 text-sm transition-colors flex items-center justify-between ${
-                                          invItem.remaining_stock <= 0
+                                          invItem.on_hand <= 0
                                             ? "text-gray-400 bg-gray-50 cursor-not-allowed"
                                             : "text-gray-900 hover:bg-blue-50 cursor-pointer"
                                         }`}
                                       >
                                         <span className="truncate pr-4">
                                           <span className="font-semibold text-gray-700 mr-2">
-                                            {invItem.item_no}
+                                            {invItem.item_code}
                                           </span>
                                           {invItem.description}
                                         </span>
                                         <span
                                           className={`flex-shrink-0 text-xs px-2 py-1 rounded font-medium ${
-                                            invItem.remaining_stock <= 0
+                                            invItem.on_hand <= 0
                                               ? "bg-red-100 text-red-700"
                                               : "bg-green-100 text-green-700"
                                           }`}
                                         >
-                                          {invItem.remaining_stock <= 0
+                                          {invItem.on_hand <= 0
                                             ? "Out of stock"
                                             : "Available"}
                                         </span>
@@ -1233,26 +1054,26 @@ export function UserRequestPage() {
                                   {availableItems
                                     .filter(
                                       (invItem) =>
-                                        items[index].id === invItem.item_no ||
+                                        items[index].itemId === invItem.id ||
                                         !items.some(
                                           (item, idx) =>
                                             idx !== index &&
-                                            item.id === invItem.item_no,
+                                            item.itemId === invItem.id,
                                         ),
                                     )
                                     .map((invItem) => (
                                       <button
-                                        key={invItem.item_no}
+                                        key={invItem.item_code}
                                         type="button"
                                         onClick={() =>
                                           selectFromDropdown(
                                             index,
-                                            invItem.item_no,
+                                            invItem.item_code,
                                           )
                                         }
-                                        disabled={invItem.remaining_stock <= 0}
+                                        disabled={invItem.on_hand <= 0}
                                         className={`w-full text-left px-4 py-2 text-sm transition-colors flex items-center justify-between ${
-                                          invItem.remaining_stock <= 0
+                                          invItem.on_hand <= 0
                                             ? "text-gray-400 bg-gray-50 cursor-not-allowed"
                                             : "text-gray-900 hover:bg-blue-50 cursor-pointer"
                                         }`}
@@ -1260,17 +1081,17 @@ export function UserRequestPage() {
                                         <span className="truncate pr-4">
                                           {invItem.description}
                                           <span className="text-gray-500 ml-2 font-mono text-xs">
-                                            ({invItem.item_no})
+                                            ({invItem.item_code})
                                           </span>
                                         </span>
                                         <span
                                           className={`flex-shrink-0 text-xs px-2 py-1 rounded font-medium ${
-                                            invItem.remaining_stock <= 0
+                                            invItem.on_hand <= 0
                                               ? "bg-red-100 text-red-700"
                                               : "bg-green-100 text-green-700"
                                           }`}
                                         >
-                                          {invItem.remaining_stock <= 0
+                                          {invItem.on_hand <= 0
                                             ? "Out of stock"
                                             : "Available"}
                                         </span>
@@ -1362,6 +1183,8 @@ export function UserRequestPage() {
                 <button
                   type="button"
                   onClick={handleAddItem}
+                  aria-label="Add another item"
+                  title="Add another item"
                   className="bg-black text-white w-12 h-12 rounded-full flex items-center justify-center hover:bg-gray-800 hover:scale-110 hover:shadow-xl transition-all shadow-lg"
                 >
                   <Plus className="w-6 h-6" />
@@ -1405,6 +1228,18 @@ export function UserRequestPage() {
                   Your inventory request has been submitted and is now pending
                   admin review.
                 </p>
+                {refNo && (
+                  <p className="mt-4 text-gray-700">
+                    Reference number:{" "}
+                    <strong className="font-mono" data-testid="ref-no">
+                      {refNo}
+                    </strong>
+                    <br />
+                    <span className="text-sm text-gray-500">
+                      Give this to the GSO staff when you pick up your items.
+                    </span>
+                  </p>
+                )}
               </div>
               <div className="pt-6">
                 <button

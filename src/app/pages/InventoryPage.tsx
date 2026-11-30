@@ -1,2160 +1,532 @@
-import { useState, useEffect, useRef } from "react";
-import {
-  PackageOpen,
-  Package,
-  Search,
-  Plus,
-  TrendingDown,
-  TrendingUp,
-  AlertTriangle,
-  X,
-  LayoutDashboard,
-  Inbox,
-  BarChart3,
-  LogOut,
-  Edit,
-  Trash2,
-  Save,
-  Info,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router";
+import { Archive, ArchiveRestore, ClipboardCheck, History, Pencil, Plus, Search, SlidersHorizontal, Truck } from "lucide-react";
 import { toast } from "sonner";
-import { useNavigate, useLocation } from "react-router";
-import { supabase } from "../../supabaseClient";
+import {
+  api,
+  errorMessage,
+  formatDateTime,
+  manilaLocalToIso,
+  MOVEMENT_LABEL,
+  type Facility,
+  type Item,
+  type ItemInput,
+  type ItemType,
+  type Movement,
+  type Unit,
+} from "../../lib/api";
+import {
+  btnDanger,
+  btnPrimary,
+  btnSecondary,
+  Card,
+  Empty,
+  ErrorBox,
+  Field,
+  inputCls,
+  Loading,
+  Modal,
+  PageHeader,
+  toInt,
+} from "../components/admin/ui";
 
-interface Unit {
-  pkid: string; // UUID
-  name: string;
-}
-
-interface InventoryItem {
-  item_no: string;
-  description: string;
-  unit_id: string; // UUID foreign key
-  units?: Unit; // Nested unit object from JOIN
-  remaining_stock: number;
-  critical_stock?: number; // Emergency floor - items must not go below this
-  stock_threshold?: number; // Early warning trigger - alert when stock falls below this
-}
-
-type EditableInventoryItem = Omit<
-  InventoryItem,
-  "remaining_stock" | "critical_stock" | "stock_threshold"
-> & {
-  remaining_stock: number | "";
-  critical_stock: number | "" | undefined;
-  stock_threshold: number | "" | undefined;
-};
-
-type NewItemForm = {
-  item_no: string;
-  description: string;
-  unit_id: string; // UUID
-  remaining_stock: number | "";
-  critical_stock: number | "";
-  stock_threshold: number | "";
-};
+type Dialog =
+  | { kind: "edit"; item: Item | null }
+  | { kind: "delivery"; item: Item }
+  | { kind: "adjust"; item: Item }
+  | { kind: "count"; item: Item }
+  | { kind: "history"; item: Item }
+  | { kind: "archive"; item: Item };
 
 export function InventoryPage() {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const [inventory, setInventory] = useState<InventoryItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [actionLoading, setActionLoading] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState("all");
-  const [prefixFilter, setPrefixFilter] = useState("all");
-  const [sortOption, setSortOption] = useState<
-    | "name-az"
-    | "name-za"
-    | "unit-az"
-    | "unit-za"
-    | "stock-high"
-    | "stock-low"
-    | "id-az"
-    | "id-za"
-  >("name-az");
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState<10 | 20>(10);
-  const [showRestockModal, setShowRestockModal] = useState(false);
-  const [selectedItem, setSelectedItem] = useState<InventoryItem | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<InventoryItem | null>(null);
-  const [showDeleteModal, setShowDeleteModal] = useState(false);
-  const [restockAmount, setRestockAmount] = useState("");
-  const [resupplyDate, setResupplyDate] = useState("");
-  const [isSidebarExpanded, setIsSidebarExpanded] = useState(() => {
-    if (typeof window === "undefined") return false;
-    const stored = localStorage.getItem("sidebarExpanded");
-    return stored ? JSON.parse(stored) : false;
-  });
-  const [isSidebarPinned, setIsSidebarPinned] = useState(() => {
-    if (typeof window === "undefined") return false;
-    const stored = localStorage.getItem("sidebarPinned");
-    return stored ? JSON.parse(stored) : false;
-  });
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [showEditModal, setShowEditModal] = useState(false);
-  const [editingItem, setEditingItem] = useState<EditableInventoryItem | null>(
-    null,
-  );
-  const [editOriginalItemNo, setEditOriginalItemNo] = useState("");
-  const [itemIdPrefix, setItemIdPrefix] = useState<"JMS" | "GYM-S">("JMS");
-  const [itemIdNumber, setItemIdNumber] = useState("");
-  const [itemIdLetter, setItemIdLetter] = useState("");
-  const [itemIdExists, setItemIdExists] = useState(false);
-  const [itemNameExists, setItemNameExists] = useState(false);
-  const [unitNameExists, setUnitNameExists] = useState(false);
-  const [availableUnits, setAvailableUnits] = useState<Unit[]>([]);
-  const [showAddUnitModal, setShowAddUnitModal] = useState(false);
-  const [newUnitName, setNewUnitName] = useState("");
-  const [newItem, setNewItem] = useState<NewItemForm>({
-    item_no: "",
-    description: "",
-    unit_id: "",
-    remaining_stock: "",
-    critical_stock: "",
-    stock_threshold: "",
-  });
-  const subscriptionRef = useRef<ReturnType<typeof supabase.channel> | null>(
-    null,
-  );
+  const [params, setParams] = useSearchParams();
+  const [items, setItems] = useState<Item[] | null>(null);
+  const [units, setUnits] = useState<Unit[]>([]);
+  const [facilities, setFacilities] = useState<Facility[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [section, setSection] = useState("all");
+  const [type, setType] = useState<"all" | ItemType>("all");
+  const lowOnly = params.get("filter") === "low";
+  const showArchived = params.get("archived") === "1";
+  const [dialog, setDialog] = useState<Dialog | null>(null);
 
-  // Authentication and session check
-  useEffect(() => {
-    const checkAuth = async () => {
-      const role = localStorage.getItem("facility_link_role");
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-
-      if (role !== "admin" || !session) {
-        toast.error("Unauthorized access. Please login as admin.");
-        navigate("/admin/login");
-      }
-    };
-
-    checkAuth();
-  }, [navigate]);
-
-  // Check for navigation state to set sort option
-  useEffect(() => {
-    const state = location.state as { sortOption?: string } | null;
-    if (state?.sortOption === "stock-low") {
-      setSortOption("stock-low");
+  const load = useCallback(async () => {
+    try {
+      const [it, un, fa] = await Promise.all([api.listItems(showArchived), api.listUnits(), api.listFacilities()]);
+      setItems(it);
+      setUnits(un);
+      setFacilities(fa);
+      setError(null);
+    } catch (e) {
+      setError(errorMessage(e));
     }
-  }, [location.state]);
+  }, [showArchived]);
 
   useEffect(() => {
-    fetchInventory();
-    fetchAvailableUnits();
+    load();
+  }, [load]);
 
-    // Unsubscribe from previous subscription if it exists
-    if (subscriptionRef.current) {
-      subscriptionRef.current.unsubscribe();
-    }
-
-    // Set up real-time subscriptions for inventory, units, and deliveries tables
-    const subscription = supabase
-      .channel("inventory-channel")
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "inventory",
-        },
-        () => {
-          fetchInventory();
-        },
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "units",
-        },
-        () => {
-          fetchAvailableUnits();
-        },
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "deliveries",
-        },
-        () => {
-          fetchInventory();
-        },
-      )
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          console.log("Inventory real-time subscription active");
-        }
-      });
-
-    subscriptionRef.current = subscription;
-
-    // Cleanup on unmount
-    return () => {
-      if (subscriptionRef.current) {
-        subscriptionRef.current.unsubscribe();
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    localStorage.setItem("sidebarExpanded", JSON.stringify(isSidebarExpanded));
-  }, [isSidebarExpanded]);
-
-  useEffect(() => {
-    localStorage.setItem("sidebarPinned", JSON.stringify(isSidebarPinned));
-  }, [isSidebarPinned]);
-
-  const fetchInventory = async () => {
-    setLoading(true);
-    const { data, error } = await supabase
-      .from("inventory")
-      .select(
-        "item_no, description, unit_id, remaining_stock, critical_stock, stock_threshold, units!inner(pkid, name)",
-      )
-      .order("description", { ascending: true });
-
-    if (error) {
-      toast.error("Failed to load inventory");
-      console.error(error);
-    } else {
-      const mappedData = (data || []).map((item) => ({
-        ...item,
-        units: Array.isArray(item.units) ? item.units[0] : item.units,
-      }));
-      setInventory(mappedData);
-    }
-    setLoading(false);
+  const toggleParam = (key: string, value: string, on: boolean) => {
+    const next = new URLSearchParams(params);
+    if (on) next.set(key, value);
+    else next.delete(key);
+    setParams(next, { replace: true });
   };
 
-  // ── FETCH AVAILABLE UNITS FROM DATABASE ─────────────────────────────────────
-  const fetchAvailableUnits = async () => {
-    const { data, error } = await supabase
-      .from("units")
-      .select("pkid, name")
-      .order("name", { ascending: true });
-
-    if (error) {
-      console.error("Failed to load units:", error);
-      toast.error("Failed to load unit options");
-    } else {
-      setAvailableUnits(data || []);
-    }
-  };
-
-  // Fetch units on component mount
-  useEffect(() => {
-    fetchAvailableUnits();
-  }, []);
-
-  // ── HELPERS ───────────────────────────────────────────────────────────────
-  const buildItemNo = (
-    prefix: "JMS" | "GYM-S",
-    number: string,
-    letter: string,
-  ) => {
-    const formattedLetter = letter.toUpperCase();
-    return prefix === "JMS"
-      ? `JMS${number}${formattedLetter}`
-      : `GYM-S-${number}${formattedLetter}`;
-  };
-
-  // FIX: correctly parse both JMS and GYM-S- prefixes
-  const parseItemNo = (itemNo: string) => {
-    if (itemNo.startsWith("GYM-S-")) {
-      // GYM-S-010A → prefix=GYM-S, number=010, letter=A
-      const rest = itemNo.slice(6); // "010A" or "010"
-      const number = rest.slice(0, 3);
-      const letter = rest.slice(3).toUpperCase();
-      return { prefix: "GYM-S" as "GYM-S", number, letter };
-    }
-
-    if (itemNo.startsWith("JMS")) {
-      // JMS010A → prefix=JMS, number=010, letter=A
-      const rest = itemNo.slice(3); // "010A" or "010"
-      const number = rest.slice(0, 3);
-      const letter = rest.slice(3).toUpperCase();
-      return { prefix: "JMS" as "JMS", number, letter };
-    }
-
-    return { prefix: "JMS" as "JMS", number: "", letter: "" };
-  };
-
-  // ── ADD ──────────────────────────────────────────────────────────────────
-  // ── ADD NEW UNIT ────────────────────────────────────────────────────────────
-  const handleAddNewUnit = async () => {
-    if (!newUnitName.trim()) {
-      toast.error("Please enter a unit name");
-      return;
-    }
-
-    if (unitNameExists) {
-      toast.error(`Unit "${newUnitName}" already exists`);
-      return;
-    }
-
-    setActionLoading(true);
-    const { data, error } = await supabase
-      .from("units")
-      .insert({ name: newUnitName.trim() })
-      .select();
-
-    if (error) {
-      toast.error("Failed to add unit");
-      console.error(error);
-    } else {
-      toast.success(`Unit "${newUnitName}" added successfully`);
-      setNewUnitName("");
-      setUnitNameExists(false);
-      setShowAddUnitModal(false);
-      fetchAvailableUnits();
-      // Auto-select the newly added unit
-      if (data && data[0]) {
-        setNewItem({ ...newItem, unit_id: data[0].pkid });
-      }
-    }
-    setActionLoading(false);
-  };
-
-  const handleAddItem = async () => {
-    if (!itemIdNumber || !newItem.description) {
-      toast.error("Please fill in all required fields");
-      return;
-    }
-
-    if (itemIdNumber.length !== 3) {
-      toast.error("Item number must be exactly 3 digits");
-      return;
-    }
-
-    const finalItemNo = buildItemNo(itemIdPrefix, itemIdNumber, itemIdLetter);
-
-    if (itemIdExists) {
-      toast.error(
-        `Item ID ${finalItemNo} already exists. Please use a different combination.`,
-      );
-      return;
-    }
-
-    if (itemNameExists) {
-      toast.error(
-        `An item with the name "${newItem.description}" already exists in inventory.`,
-      );
-      return;
-    }
-
-    setActionLoading(true);
-    const { error } = await supabase.from("inventory").insert({
-      item_no: finalItemNo,
-      description: newItem.description,
-      unit_id: newItem.unit_id,
-      remaining_stock:
-        newItem.remaining_stock === "" ? 0 : newItem.remaining_stock,
-      critical_stock:
-        newItem.critical_stock === "" ? 0 : newItem.critical_stock,
-      stock_threshold:
-        newItem.stock_threshold === "" ? 0 : newItem.stock_threshold,
+  const shown = useMemo(() => {
+    if (!items) return [];
+    const q = search.trim().toLowerCase();
+    return items.filter((i) => {
+      if (q && !i.item_code.toLowerCase().includes(q) && !i.description.toLowerCase().includes(q)) return false;
+      if (section === "none" ? i.facility_id !== null : section !== "all" && i.facility_id !== section) return false;
+      if (type !== "all" && i.item_type !== type) return false;
+      if (lowOnly && !(i.stock_threshold != null && i.on_hand <= i.stock_threshold)) return false;
+      return true;
     });
+  }, [items, search, section, type, lowOnly]);
 
-    if (error) {
-      if (error.code === "23505") {
-        toast.error("Item ID already exists. Please use a unique ID.");
-      } else {
-        toast.error("Failed to add item");
-        console.error(error);
-      }
-    } else {
-      toast.success(`Successfully added ${newItem.description} to inventory`);
-      setNewItem({
-        item_no: "",
-        description: "",
-        unit_id: "",
-        remaining_stock: "",
-        critical_stock: "",
-        stock_threshold: "",
-      });
-      setItemIdPrefix("JMS");
-      setItemIdNumber("");
-      setItemIdLetter("");
-      setItemIdExists(false);
-      setShowAddModal(false);
-      fetchInventory();
-    }
-    setActionLoading(false);
+  const close = () => setDialog(null);
+  const done = () => {
+    close();
+    load();
   };
-
-  // ── EDIT (with safe item_no migration) ─────────────────────────────────
-  const handleEditItem = async () => {
-    if (!editingItem) return;
-
-    if (itemIdNumber.length !== 3) {
-      toast.error("Item number must be exactly 3 digits");
-      return;
-    }
-
-    if (itemIdExists) {
-      toast.error("Item ID already exists. Please choose a different one.");
-      return;
-    }
-
-    const newItemNo = buildItemNo(itemIdPrefix, itemIdNumber, itemIdLetter);
-    const oldItemNo = editOriginalItemNo;
-    const itemNoChanged = newItemNo !== oldItemNo;
-
-    setActionLoading(true);
-    try {
-      if (itemNoChanged) {
-        // Get the current stock from the original item to calculate delta
-        const currentItem = inventory.find((i) => i.item_no === oldItemNo);
-        const currentStock = currentItem?.remaining_stock || 0;
-        const newStock =
-          typeof editingItem.remaining_stock === "string"
-            ? parseInt(editingItem.remaining_stock) || 0
-            : editingItem.remaining_stock;
-        const delta = newStock - currentStock;
-
-        // Create the new inventory row first so child FK updates point to a valid parent.
-        const { error: insertError } = await supabase.from("inventory").insert({
-          item_no: newItemNo,
-          description: editingItem.description,
-          unit_id: editingItem.unit_id,
-          remaining_stock: newStock,
-          critical_stock:
-            typeof editingItem.critical_stock === "string"
-              ? parseInt(editingItem.critical_stock as string) || 0
-              : editingItem.critical_stock,
-          stock_threshold:
-            typeof editingItem.stock_threshold === "string"
-              ? parseInt(editingItem.stock_threshold as string) || 0
-              : editingItem.stock_threshold,
-        });
-
-        if (insertError) {
-          console.error("Failed to create new inventory row:", insertError);
-          toast.error("Failed to update item: " + insertError.message);
-          return;
-        }
-
-        const updateTargets = [
-          "requests",
-          "deliveries",
-          "inventory_history",
-        ] as const;
-        for (const table of updateTargets) {
-          const { error: updateError } = await supabase
-            .from(table)
-            .update({ item_no: newItemNo })
-            .eq("item_no", oldItemNo);
-
-          if (updateError) {
-            console.error(`Failed to update ${table}:`, updateError);
-            await supabase.from("inventory").delete().eq("item_no", newItemNo);
-            toast.error(
-              `Failed to update related ${table}: ` + updateError.message,
-            );
-            return;
-          }
-        }
-
-        const { error: deleteError } = await supabase
-          .from("inventory")
-          .delete()
-          .eq("item_no", oldItemNo);
-
-        if (deleteError) {
-          console.error("Failed to remove old inventory row:", deleteError);
-          await supabase.from("inventory").delete().eq("item_no", newItemNo);
-          toast.error("Failed to complete item update: " + deleteError.message);
-          return;
-        }
-
-        // Conditional Delivery Sync: If stock increased, create delivery record
-        if (delta > 0) {
-          const deliveryDate = new Date().toISOString();
-
-          const { error: deliveryError } = await supabase
-            .from("deliveries")
-            .insert({
-              item_no: newItemNo,
-              quantity_delivered: delta,
-              delivery_date: deliveryDate,
-            });
-
-          if (deliveryError) {
-            console.error("Failed to create delivery record:", deliveryError);
-            toast.error(
-              `Item ID updated but delivery record failed to create: ${deliveryError.message}`,
-            );
-          } else {
-            toast.success(
-              `Successfully updated ${editingItem.description}. Delivery record created for ${delta} ${currentItem?.units?.name || "unit"}(s).`,
-            );
-          }
-        } else {
-          toast.success(`Successfully updated ${editingItem.description}`);
-        }
-
-        setEditingItem(null);
-        setEditOriginalItemNo("");
-        setShowEditModal(false);
-        fetchInventory();
-        return;
-      }
-
-      const newRemainingStock =
-        typeof editingItem.remaining_stock === "string"
-          ? parseInt(editingItem.remaining_stock) || 0
-          : editingItem.remaining_stock;
-
-      // Get the current stock from the original item to calculate delta
-      const currentItem = inventory.find((i) => i.item_no === oldItemNo);
-      const currentStock = currentItem?.remaining_stock || 0;
-      const delta = newRemainingStock - currentStock;
-
-      const { error } = await supabase
-        .from("inventory")
-        .update({
-          description: editingItem.description,
-          unit_id: editingItem.unit_id,
-          remaining_stock: newRemainingStock,
-          critical_stock:
-            typeof editingItem.critical_stock === "string"
-              ? parseInt(editingItem.critical_stock as string) || 0
-              : editingItem.critical_stock,
-          stock_threshold:
-            typeof editingItem.stock_threshold === "string"
-              ? parseInt(editingItem.stock_threshold as string) || 0
-              : editingItem.stock_threshold,
-        })
-        .eq("item_no", oldItemNo);
-
-      if (error) {
-        toast.error("Failed to update item: " + error.message);
-        console.error(error);
-      } else {
-        // Conditional Delivery Sync: If stock increased, create delivery record
-        if (delta > 0) {
-          const deliveryDate = new Date().toISOString();
-
-          const { error: deliveryError } = await supabase
-            .from("deliveries")
-            .insert({
-              item_no: oldItemNo,
-              quantity_delivered: delta,
-              delivery_date: deliveryDate,
-            });
-
-          if (deliveryError) {
-            console.error("Failed to create delivery record:", deliveryError);
-            toast.error(
-              `Item updated but delivery record failed to create: ${deliveryError.message}`,
-            );
-          } else {
-            toast.success(
-              `Successfully updated ${editingItem.description}. Delivery record created for ${delta} ${currentItem?.units?.name || "unit"}(s).`,
-            );
-          }
-        } else {
-          toast.success(`Successfully updated ${editingItem.description}`);
-        }
-
-        setEditingItem(null);
-        setEditOriginalItemNo("");
-        setShowEditModal(false);
-        fetchInventory();
-      }
-    } catch (err) {
-      toast.error("An unexpected error occurred while updating");
-      console.error(err);
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  // ── REMOVE ───────────────────────────────────────────────────────────────
-  const handleRemoveItem = async (itemId: string) => {
-    const item = inventory.find((i) => i.item_no === itemId);
-    if (!item) return;
-
-    setActionLoading(true);
-    try {
-      // Delete related records first to avoid FK constraint violations
-      await supabase.from("requests").delete().eq("item_no", itemId);
-      await supabase.from("deliveries").delete().eq("item_no", itemId);
-      await supabase.from("inventory_history").delete().eq("item_no", itemId);
-
-      const { error } = await supabase
-        .from("inventory")
-        .delete()
-        .eq("item_no", itemId);
-
-      if (error) {
-        toast.error("Failed to remove item: " + error.message);
-        console.error(error);
-      } else {
-        toast.success(
-          `Successfully removed ${item.description} from inventory`,
-        );
-        fetchInventory();
-      }
-    } catch (err) {
-      toast.error("An error occurred while removing the item");
-      console.error(err);
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const requestRemoveItem = (item: InventoryItem) => {
-    setDeleteTarget(item);
-    setShowDeleteModal(true);
-  };
-
-  const confirmRemoveItem = async () => {
-    if (!deleteTarget) return;
-    setShowDeleteModal(false);
-    await handleRemoveItem(deleteTarget.item_no);
-    setDeleteTarget(null);
-  };
-
-  // ── RESTOCK ──────────────────────────────────────────────────────────────
-  const handleRestock = async () => {
-    if (!selectedItem || !restockAmount) {
-      toast.error("Please enter a valid restock amount");
-      return;
-    }
-
-    const amount = parseInt(restockAmount);
-    if (amount <= 0) {
-      toast.error("Restock amount must be greater than 0");
-      return;
-    }
-
-    setActionLoading(true);
-
-    try {
-      const deliveryDate =
-        resupplyDate || new Date().toISOString().split("T")[0];
-      const { error: deliveryError } = await supabase
-        .from("deliveries")
-        .insert({
-          item_no: selectedItem.item_no,
-          quantity_delivered: amount,
-          delivery_date: deliveryDate,
-        });
-
-      if (deliveryError) {
-        toast.error(deliveryError.message || "Failed to record delivery");
-        console.error("Delivery Error:", deliveryError);
-        return;
-      }
-
-      const { error: inventoryError } = await supabase
-        .from("inventory")
-        .update({ remaining_stock: selectedItem.remaining_stock + amount })
-        .eq("item_no", selectedItem.item_no);
-
-      if (inventoryError) {
-        toast.error(
-          inventoryError.message || "Failed to update inventory stock",
-        );
-        console.error("Inventory Error:", inventoryError);
-        return;
-      }
-
-      toast.success(
-        `Successfully restocked ${amount} ${selectedItem.units?.name || "unit"}(s) of ${selectedItem.description}`,
-      );
-      setShowRestockModal(false);
-      setSelectedItem(null);
-      setRestockAmount("");
-      setResupplyDate("");
-      fetchInventory();
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  // ── QUICK ADJUST ─────────────────────────────────────────────────────────
-  const handleAdjustQuantity = async (
-    item: InventoryItem,
-    adjustment: number,
-  ) => {
-    const currentStock = item.remaining_stock;
-    const newStock = Math.max(0, currentStock + adjustment);
-
-    // Update inventory
-    const { error: inventoryError } = await supabase
-      .from("inventory")
-      .update({ remaining_stock: newStock })
-      .eq("item_no", item.item_no);
-
-    if (inventoryError) {
-      toast.error("Failed to adjust quantity");
-      console.error(inventoryError);
-      return;
-    }
-
-    // Conditional Delivery Sync: If stock increased, create delivery record
-    if (newStock > currentStock) {
-      const delta = newStock - currentStock;
-      const deliveryDate = new Date().toISOString();
-
-      const { error: deliveryError } = await supabase
-        .from("deliveries")
-        .insert({
-          item_no: item.item_no,
-          quantity_delivered: delta,
-          delivery_date: deliveryDate,
-        });
-
-      if (deliveryError) {
-        console.error("Failed to create delivery record:", deliveryError);
-        toast.error("Quantity adjusted but delivery record failed to create");
-      } else {
-        toast.success(
-          `Stock adjusted by ${adjustment}. Delivery record created for ${delta} ${item.units?.name || "unit"}(s).`,
-        );
-      }
-    } else {
-      toast.success(`Stock adjusted by ${adjustment}.`);
-    }
-
-    fetchInventory();
-  };
-
-  const openRestockModal = (item: InventoryItem) => {
-    setSelectedItem(item);
-    setRestockAmount("");
-    setShowRestockModal(true);
-  };
-
-  const openAddModal = () => {
-    setShowAddModal(true);
-    setNewItem({
-      item_no: "",
-      description: "",
-      unit_id: "",
-      remaining_stock: "",
-      critical_stock: "",
-      stock_threshold: "",
-    });
-    setItemIdPrefix("JMS");
-    setItemIdNumber("");
-    setItemIdLetter("");
-    setItemIdExists(false);
-    setItemNameExists(false);
-  };
-
-  const openEditModal = (item: InventoryItem) => {
-    const parsed = parseItemNo(item.item_no);
-    setItemIdPrefix(parsed.prefix);
-    setItemIdNumber(parsed.number);
-    setItemIdLetter(parsed.letter);
-    setEditOriginalItemNo(item.item_no);
-    setItemIdExists(false);
-    setEditingItem({
-      ...item,
-      remaining_stock: item.remaining_stock === 0 ? "" : item.remaining_stock,
-      critical_stock: item.critical_stock === 0 ? "" : item.critical_stock,
-      stock_threshold: item.stock_threshold === 0 ? "" : item.stock_threshold,
-    } as EditableInventoryItem);
-    setShowEditModal(true);
-  };
-
-  // Real-time check for duplicate Item ID
-  const checkItemIdExists = (
-    prefix: "JMS" | "GYM-S",
-    number: string,
-    letter: string,
-    currentItemId = "",
-  ) => {
-    if (number) {
-      const testId = buildItemNo(prefix, number, letter);
-      const exists = inventory.some(
-        (item) => item.item_no === testId && item.item_no !== currentItemId,
-      );
-      setItemIdExists(exists);
-    } else {
-      setItemIdExists(false);
-    }
-  };
-
-  // Real-time check for duplicate Item Name
-  const checkItemNameExists = (description: string, currentItemNo = "") => {
-    if (description.trim()) {
-      const exists = inventory.some(
-        (item) =>
-          item.description.toLowerCase() === description.toLowerCase() &&
-          item.item_no !== currentItemNo,
-      );
-      setItemNameExists(exists);
-    } else {
-      setItemNameExists(false);
-    }
-  };
-
-  // Real-time check for duplicate Unit Name
-  const checkUnitNameExists = (name: string) => {
-    if (name.trim()) {
-      const exists = availableUnits.some(
-        (unit) => unit.name.toLowerCase() === name.toLowerCase(),
-      );
-      setUnitNameExists(exists);
-    } else {
-      setUnitNameExists(false);
-    }
-  };
-
-  const getStockStatus = (item: InventoryItem) => {
-    if (item.critical_stock === undefined || item.critical_stock === null) {
-      return {
-        label: "Unknown",
-        color: "text-gray-600 bg-gray-50",
-        icon: Package,
-      };
-    }
-
-    const currentStock = item.remaining_stock;
-    const critical = item.critical_stock; // may be 0 — that's valid
-    const threshold = item.stock_threshold ?? 0;
-
-    // At or below the emergency floor
-    if (currentStock <= critical) {
-      return {
-        label: "Critical",
-        color: "text-red-600 bg-red-50",
-        icon: AlertTriangle,
-      };
-    }
-
-    // Between critical and the early-warning threshold
-    if (threshold > 0 && currentStock <= threshold) {
-      return {
-        label: "Low",
-        color: "text-orange-600 bg-orange-50",
-        icon: TrendingDown,
-      };
-    }
-
-    // Just above threshold — getting there
-    if (threshold > 0 && currentStock <= threshold * 1.5) {
-      return {
-        label: "Stable",
-        color: "text-blue-600 bg-blue-50",
-        icon: Package,
-      };
-    }
-
-    return {
-      label: "Adequate",
-      color: "text-green-600 bg-green-50",
-      icon: TrendingUp,
-    };
-  };
-  // Extract item prefix for category filtering
-  const getItemPrefix = (itemNo: string): string => {
-    if (itemNo.startsWith("GYM-S")) return "GYM";
-    if (itemNo.startsWith("JMS")) return "JMS";
-    return "";
-  };
-
-  const categories = Array.from(
-    new Set(inventory.map((item) => item.units?.name || "").filter(Boolean)),
-  ).sort();
-
-  const filteredInventory = inventory.filter((item) => {
-    const matchesSearch =
-      item.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      item.item_no.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesUnit =
-      categoryFilter === "all" || item.units?.name === categoryFilter;
-    const itemPrefix = getItemPrefix(item.item_no);
-    const matchesPrefix =
-      prefixFilter === "all" ||
-      (prefixFilter === "JMS" && itemPrefix === "JMS") ||
-      (prefixFilter === "GYM" && itemPrefix === "GYM");
-    return matchesSearch && matchesUnit && matchesPrefix;
-  });
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [searchQuery, categoryFilter, prefixFilter, sortOption, pageSize]);
-
-  const totalItems = inventory.reduce(
-    (sum, item) => sum + item.remaining_stock,
-    0,
-  );
-  const lowStockCount = inventory.filter(
-    (item) =>
-      item.critical_stock !== undefined &&
-      item.critical_stock !== null &&
-      item.remaining_stock <= item.critical_stock,
-  ).length;
-
-  const menuItems = [
-    { path: "/admin", icon: LayoutDashboard, label: "Dashboard" },
-    { path: "/admin/inbox", icon: Inbox, label: "Inbox" },
-    { path: "/admin/inventory", icon: PackageOpen, label: "Inventory" },
-    { path: "/admin/analytics", icon: BarChart3, label: "Analytics Report" },
-  ];
-
-  const handleLogout = async () => {
-    await supabase.auth.signOut();
-    localStorage.removeItem("facility_link_role");
-    localStorage.removeItem("facility_link_user");
-    toast.success("Logged out successfully");
-    navigate("/admin/login");
-  };
-
-  const getSortedInventory = (items: InventoryItem[]) => {
-    const sorted = [...items];
-    switch (sortOption) {
-      case "name-az":
-        return sorted.sort((a, b) =>
-          (a.description || "").localeCompare(b.description || ""),
-        );
-      case "name-za":
-        return sorted.sort((a, b) =>
-          (b.description || "").localeCompare(a.description || ""),
-        );
-      case "unit-az":
-        return sorted.sort((a, b) =>
-          (a.units?.name || "").localeCompare(b.units?.name || ""),
-        );
-      case "unit-za":
-        return sorted.sort((a, b) =>
-          (b.units?.name || "").localeCompare(a.units?.name || ""),
-        );
-      case "stock-high":
-        return sorted.sort((a, b) => b.remaining_stock - a.remaining_stock);
-      case "stock-low":
-        return sorted.sort((a, b) => a.remaining_stock - b.remaining_stock);
-      case "id-az":
-        return sorted.sort((a, b) =>
-          (a.item_no || "").localeCompare(b.item_no || ""),
-        );
-      case "id-za":
-        return sorted.sort((a, b) =>
-          (b.item_no || "").localeCompare(a.item_no || ""),
-        );
-      default:
-        return sorted;
-    }
-  };
-
-  const sortedFilteredInventory = getSortedInventory(filteredInventory);
-  const inventoryTotalPages = Math.max(
-    1,
-    Math.ceil(sortedFilteredInventory.length / pageSize),
-  );
-  const inventoryStartIndex = (currentPage - 1) * pageSize;
-  const inventoryEndIndex = inventoryStartIndex + pageSize;
-  const paginatedInventory = sortedFilteredInventory.slice(
-    inventoryStartIndex,
-    inventoryEndIndex,
-  );
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [searchQuery, categoryFilter, prefixFilter, sortOption, pageSize]);
-
-  useEffect(() => {
-    if (currentPage > inventoryTotalPages) {
-      setCurrentPage(inventoryTotalPages);
-    }
-  }, [currentPage, inventoryTotalPages]);
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      {/* Top Navigation Bar */}
-      <header className="bg-white shadow-sm fixed top-0 left-0 right-0 z-30">
-        <div className="flex items-center justify-between px-4 lg:px-6 h-16">
-          <div className="flex items-center gap-3">
-            <div className="bg-[#4A89B0] p-2 rounded-lg">
-              <PackageOpen className="w-6 h-6 text-white" />
-            </div>
-            <div>
-              <h1 className="font-bold text-gray-900">
-                FacilityLink: Centralized Inventory System
-              </h1>
-              <p className="text-xs text-gray-500">Admin Portal</p>
-            </div>
-          </div>
-          <button
-            onClick={handleLogout}
-            className="flex items-center gap-2 px-4 py-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-          >
-            <LogOut className="w-5 h-5" />
-            <span className="hidden sm:inline">Logout</span>
+    <div>
+      <PageHeader
+        title="Inventory"
+        subtitle="Stock only changes through deliveries, issues, returns and adjustments, and each one is recorded."
+        actions={
+          <button className={btnPrimary} onClick={() => setDialog({ kind: "edit", item: null })}>
+            <Plus className="w-4 h-4" /> Add item
           </button>
+        }
+      />
+
+      <Card className="p-3 mb-4">
+        <div className="flex flex-col lg:flex-row gap-2 lg:items-center">
+          <div className="relative lg:w-80">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+            <input className={`${inputCls} pl-9`} placeholder="Search code or description" value={search}
+              onChange={(e) => setSearch(e.target.value)} aria-label="Search items" />
+          </div>
+          <select className={`${inputCls} lg:w-56`} value={section} onChange={(e) => setSection(e.target.value)} aria-label="Section">
+            <option value="all">All sections</option>
+            {facilities.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+            <option value="none">No section</option>
+          </select>
+          <select className={`${inputCls} lg:w-44`} value={type} onChange={(e) => setType(e.target.value as "all" | ItemType)} aria-label="Type">
+            <option value="all">All types</option>
+            <option value="consumable">Consumable</option>
+            <option value="borrowable">Borrowable</option>
+          </select>
+          <label className="flex items-center gap-2 text-sm text-gray-700 px-2">
+            <input type="checkbox" checked={lowOnly} onChange={(e) => toggleParam("filter", "low", e.target.checked)} /> Low stock only
+          </label>
+          <label className="flex items-center gap-2 text-sm text-gray-700 px-2">
+            <input type="checkbox" checked={showArchived} onChange={(e) => toggleParam("archived", "1", e.target.checked)} /> Show archived
+          </label>
         </div>
-      </header>
+      </Card>
 
-      {/* Sidebar */}
-      <aside
-        onMouseEnter={() => !isSidebarPinned && setIsSidebarExpanded(true)}
-        onMouseLeave={() => {
-          setIsSidebarExpanded(false);
-          setIsSidebarPinned(false);
-        }}
-        className={`fixed top-16 left-0 bottom-0 bg-white shadow-lg transition-all duration-300 z-20 ${isSidebarExpanded || isSidebarPinned ? "w-64" : "w-20"}`}
-      >
-        <nav className="p-4 space-y-2">
-          {menuItems.map((item) => {
-            const Icon = item.icon;
-            const active = item.path === "/admin/inventory";
-            return (
-              <button
-                key={item.path}
-                onClick={() => {
-                  setIsSidebarPinned(true);
-                  setIsSidebarExpanded(true);
-                  navigate(item.path);
-                }}
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg transition-all ${active ? "bg-[#4A89B0] text-white shadow-md" : "text-gray-700 hover:bg-gray-100"}`}
-              >
-                <Icon className="w-5 h-5 flex-shrink-0" />
-                <span
-                  className={`font-medium whitespace-nowrap transition-opacity duration-300 ${isSidebarExpanded || isSidebarPinned ? "opacity-100" : "opacity-0 w-0 overflow-hidden"}`}
-                >
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-      </aside>
-
-      {/* Main Content */}
-      <main
-        className={`pt-16 transition-all duration-300 ${isSidebarExpanded || isSidebarPinned ? "pl-64" : "pl-20"}`}
-      >
-        <div className="p-4 lg:p-8">
-          <div className="space-y-6">
-            {/* Header */}
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-3xl font-bold text-gray-900">
-                  Inventory Management
-                </h1>
-                <p className="text-gray-600 mt-1">
-                  Track and manage your stock levels
-                </p>
-              </div>
-              <button
-                onClick={() => openAddModal()}
-                className="inline-flex items-center gap-2 px-6 py-3 bg-[#4A89B0] text-white rounded-lg hover:bg-[#3776A0] transition-colors shadow-md"
-              >
-                <Plus className="w-5 h-5" />
-                Add New Item
-              </button>
-            </div>
-
-            {/* Stats */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="bg-white rounded-xl shadow-sm p-6 border border-gray-100">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm text-gray-600">
-                      Total Items in Stock
-                    </p>
-                    <p className="text-2xl font-bold text-gray-900 mt-1">
-                      {loading ? "..." : totalItems}
-                    </p>
-                  </div>
-                  <div className="bg-blue-100 p-3 rounded-lg">
-                    <Package className="w-6 h-6 text-blue-600" />
-                  </div>
-                </div>
-              </div>
-              <div className="bg-white rounded-xl shadow-sm p-6 border border-gray-100">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm text-gray-600">Low Stock Items</p>
-                    <p className="text-2xl font-bold text-gray-900 mt-1">
-                      {loading ? "..." : lowStockCount}
-                    </p>
-                  </div>
-                  <div className="bg-red-100 p-3 rounded-lg">
-                    <AlertTriangle className="w-6 h-6 text-red-600" />
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Filters + Top Pagination */}
-            <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-              <div className="p-6">
-                <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-                  <div className="md:col-span-2">
-                    <label className="block text-sm font-medium text-gray-700 mb-2">
-                      Search
-                    </label>
-                    <div className="relative">
-                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Search by item name or ID..."
-                        className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent text-sm"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">
-                      Category
-                    </label>
-                    <select
-                      value={prefixFilter}
-                      onChange={(e) => setPrefixFilter(e.target.value)}
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent text-sm"
-                    >
-                      <option value="all">All Items</option>
-                      <option value="JMS">JMS</option>
-                      <option value="GYM">GYM</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">
-                      Unit
-                    </label>
-                    <select
-                      value={categoryFilter}
-                      onChange={(e) => setCategoryFilter(e.target.value)}
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent text-sm"
-                    >
-                      <option value="all">All Units</option>
-                      {categories.map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">
-                      Sort By
-                    </label>
-                    <select
-                      value={sortOption}
-                      onChange={(e) =>
-                        setSortOption(
-                          e.target.value as
-                            | "name-az"
-                            | "name-za"
-                            | "unit-az"
-                            | "unit-za"
-                            | "stock-high"
-                            | "stock-low"
-                            | "id-az"
-                            | "id-za",
-                        )
-                      }
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent text-sm"
-                    >
-                      <option value="name-az">Name (A-Z)</option>
-                      <option value="name-za">Name (Z-A)</option>
-                      <option value="unit-az">Unit (A-Z)</option>
-                      <option value="unit-za">Unit (Z-A)</option>
-                      <option value="stock-high">Stock (High)</option>
-                      <option value="stock-low">Stock (Low)</option>
-                      <option value="id-az">Item ID (A-Z)</option>
-                      <option value="id-za">Item ID (Z-A)</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-              <div className="flex flex-col gap-3 sm:flex-row items-center justify-between border-t border-gray-100 bg-gray-50 px-6 py-4">
-                <div className="text-sm text-gray-600">
-                  Showing{" "}
-                  {Math.min(
-                    inventoryStartIndex + 1,
-                    sortedFilteredInventory.length,
-                  )}
-                  -{Math.min(inventoryEndIndex, sortedFilteredInventory.length)}{" "}
-                  of {sortedFilteredInventory.length} items
-                </div>
-                <div className="flex flex-col sm:flex-row items-center gap-3">
-                  <div className="flex items-center gap-2 text-sm text-gray-600">
-                    <label htmlFor="inventory-page-size-top">Show:</label>
-                    <select
-                      id="inventory-page-size-top"
-                      value={pageSize}
-                      onChange={(e) => {
-                        setPageSize(Number(e.target.value) as 10 | 20);
-                      }}
-                      className="px-3 py-2 border border-gray-300 rounded-lg bg-white text-sm focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                    >
-                      <option value={10}>10</option>
-                      <option value={20}>20</option>
-                    </select>
-                  </div>
-                  <div className="flex items-center gap-2 text-sm text-gray-600">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCurrentPage(Math.max(1, currentPage - 1))
-                      }
-                      disabled={currentPage === 1}
-                      className="px-3 py-2 border border-gray-300 rounded-lg bg-white disabled:opacity-50"
-                    >
-                      ←
-                    </button>
-                    <span>
-                      Page {currentPage} of {inventoryTotalPages}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCurrentPage(
-                          Math.min(inventoryTotalPages, currentPage + 1),
-                        )
-                      }
-                      disabled={currentPage === inventoryTotalPages}
-                      className="px-3 py-2 border border-gray-300 rounded-lg bg-white disabled:opacity-50"
-                    >
-                      →
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Inventory Table */}
-            <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full">
-                  <thead className="bg-gray-50 border-b border-gray-200">
-                    <tr>
-                      <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Item
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Unit
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Current Stock
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Status
-                      </th>
-                      <th className="px-6 py-4 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Actions
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-200">
-                    {loading ? (
-                      <tr>
-                        <td
-                          colSpan={5}
-                          className="px-6 py-12 text-center text-gray-400"
-                        >
-                          Loading inventory...
-                        </td>
-                      </tr>
-                    ) : filteredInventory.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={5}
-                          className="px-6 py-12 text-center text-gray-400"
-                        >
-                          <Package className="w-12 h-12 mx-auto mb-4 opacity-30" />
-                          <p>No items found</p>
-                        </td>
-                      </tr>
-                    ) : (
-                      paginatedInventory.map((item) => {
-                        const criticalLimit = item.critical_stock || 0;
-                        const warningLimit =
-                          item.stock_threshold || criticalLimit * 2;
-                        const percentage =
-                          warningLimit > 0
-                            ? (item.remaining_stock / warningLimit) * 100
-                            : 100;
-
-                        const status = getStockStatus(item);
-                        const isCritical =
-                          item.remaining_stock <= criticalLimit;
-                        const isLow =
-                          item.remaining_stock <= warningLimit && !isCritical;
-                        const barColor = isCritical
-                          ? "bg-red-600"
-                          : isLow
-                            ? "bg-orange-500"
-                            : "bg-green-500";
-                        const StatusIcon = status.icon;
-                        return (
-                          <tr key={item.item_no} className="hover:bg-gray-50">
-                            <td className="px-6 py-4">
-                              <div className="font-semibold text-gray-900">
-                                {item.description}
-                              </div>
-                              <div className="text-xs text-gray-500 font-mono">
-                                {item.item_no}
-                              </div>
-                            </td>
-                            <td className="px-6 py-4">
-                              <span className="text-sm text-gray-700">
-                                {item.units?.name || "—"}
-                              </span>
-                            </td>
-                            <td className="px-6 py-4">
-                              <div className="text-sm font-semibold text-gray-900">
-                                {item.remaining_stock}{" "}
-                                {item.units?.name || "unit"}
-                              </div>
-                              {item.critical_stock !== undefined &&
-                                item.critical_stock !== null && (
-                                  <>
-                                    <div className="text-xs text-gray-500 flex gap-2 mt-1">
-                                      <span>
-                                        Critical: {item.critical_stock}
-                                      </span>
-                                      {item.stock_threshold ? (
-                                        <span>
-                                          Warning: {item.stock_threshold}
-                                        </span>
-                                      ) : null}
-                                    </div>
-                                    <div className="w-full bg-gray-200 rounded-full h-1.5 mt-1">
-                                      <div
-                                        className={`h-1.5 rounded-full ${barColor}`}
-                                        style={{
-                                          width: `${Math.min(percentage, 100)}%`,
-                                        }}
-                                      />
-                                    </div>
-                                  </>
-                                )}{" "}
-                            </td>
-                            <td className="px-6 py-4">
-                              <span
-                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-medium ${status.color}`}
-                              >
-                                <StatusIcon className="w-3 h-3" />
-                                {status.label}
-                              </span>
-                            </td>
-                            <td className="px-6 py-4">
-                              <div className="flex gap-2">
-                                <button
-                                  onClick={() => openRestockModal(item)}
-                                  className="inline-flex items-center gap-1 px-3 py-1 bg-[#4A89B0] text-white text-sm rounded-lg hover:bg-[#3776A0] transition-colors"
-                                >
-                                  <Plus className="w-4 h-4" />
-                                  Restock
-                                </button>
-                                <button
-                                  onClick={() => openEditModal(item)}
-                                  className="inline-flex items-center gap-1 px-3 py-1 bg-[#6B21A8] text-white text-sm rounded-lg hover:bg-[#581C87] transition-colors"
-                                >
-                                  <Edit className="w-4 h-4" />
-                                  Edit
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              <div className="flex flex-col gap-3 sm:flex-row items-center justify-between p-4 border-t border-gray-200 bg-gray-50">
-                <div className="text-sm text-gray-600">
-                  Showing{" "}
-                  {Math.min(
-                    inventoryStartIndex + 1,
-                    sortedFilteredInventory.length,
-                  )}
-                  -{Math.min(inventoryEndIndex, sortedFilteredInventory.length)}{" "}
-                  of {sortedFilteredInventory.length} items
-                </div>
-                <div className="flex flex-col sm:flex-row items-center gap-3">
-                  <div className="flex items-center gap-2 text-sm text-gray-600">
-                    <label htmlFor="inventory-page-size">Show:</label>
-                    <select
-                      id="inventory-page-size"
-                      value={pageSize}
-                      onChange={(e) => {
-                        setPageSize(Number(e.target.value) as 10 | 20);
-                      }}
-                      className="px-3 py-2 border border-gray-300 rounded-lg bg-white text-sm focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                    >
-                      <option value={10}>10</option>
-                      <option value={20}>20</option>
-                    </select>
-                  </div>
-                  <div className="flex items-center gap-2 text-sm text-gray-600">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCurrentPage(Math.max(1, currentPage - 1))
-                      }
-                      disabled={currentPage === 1}
-                      className="px-3 py-2 border border-gray-300 rounded-lg bg-white disabled:opacity-50"
-                    >
-                      ←
-                    </button>
-                    <span>
-                      Page {currentPage} of {inventoryTotalPages}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCurrentPage(
-                          Math.min(inventoryTotalPages, currentPage + 1),
-                        )
-                      }
-                      disabled={currentPage === inventoryTotalPages}
-                      className="px-3 py-2 border border-gray-300 rounded-lg bg-white disabled:opacity-50"
-                    >
-                      →
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Restock Modal */}
-            {showRestockModal && selectedItem && (
-              <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-                <div className="bg-white rounded-xl shadow-2xl max-w-md w-full">
-                  <div className="p-6 border-b border-gray-200 flex items-center justify-between">
-                    <h3 className="text-xl font-bold text-gray-900">
-                      Restock Item
-                    </h3>
-                    <button
-                      onClick={() => setShowRestockModal(false)}
-                      className="text-gray-400 hover:text-gray-600"
-                    >
-                      <X className="w-6 h-6" />
-                    </button>
-                  </div>
-                  <div className="p-6 space-y-6">
-                    <div className="bg-gray-50 rounded-lg p-4">
-                      <div className="text-sm text-gray-600 mb-1">Item</div>
-                      <div className="font-semibold text-gray-900">
-                        {selectedItem.description}
-                      </div>
-                      <div className="text-sm text-gray-600 mt-2">
-                        Current Stock
-                      </div>
-                      <div className="text-2xl font-bold text-gray-900">
-                        {selectedItem.remaining_stock}{" "}
-                        {selectedItem.units?.name || "unit"}
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
-                        Restock Amount *
-                      </label>
-                      <input
-                        type="text"
-                        value={restockAmount}
-                        onChange={(e) => {
-                          const value = e.target.value;
-                          if (
-                            value === "" ||
-                            (/^\d+$/.test(value) && parseInt(value) > 0)
-                          ) {
-                            setRestockAmount(value);
-                          }
-                        }}
-                        placeholder="Enter quantity to add"
-                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                      />
-                    </div>
-                    {restockAmount && (
-                      <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
-                        <div className="text-sm text-blue-800">
-                          New stock level will be:{" "}
-                          <span className="font-bold">
-                            {selectedItem.remaining_stock +
-                              parseInt(restockAmount)}{" "}
-                            {selectedItem.units?.name}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                  <div className="p-6 border-t border-gray-200 flex gap-3">
-                    <button
-                      onClick={() => setShowRestockModal(false)}
-                      className="flex-1 px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={handleRestock}
-                      disabled={actionLoading}
-                      className="flex-1 px-4 py-2 bg-[#4A89B0] text-white rounded-lg hover:bg-[#3776A0] transition-colors disabled:opacity-50"
-                    >
-                      {actionLoading ? "Saving..." : "Confirm Restock"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Delete Confirmation Modal */}
-            {showDeleteModal && deleteTarget && (
-              <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-60 p-4">
-                <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full overflow-hidden">
-                  <div className="p-6 border-b border-gray-200">
-                    <h3 className="text-xl font-bold text-gray-900">
-                      Confirm Delete
-                    </h3>
-                    <p className="mt-3 text-sm text-gray-600">
-                      Are you sure you want to remove "
-                      {deleteTarget.description}" from inventory? This will also
-                      delete all related requests, deliveries, and history.
-                    </p>
-                  </div>
-                  <div className="p-6 flex justify-end gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowDeleteModal(false);
-                        setDeleteTarget(null);
-                      }}
-                      className="px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={confirmRemoveItem}
-                      disabled={actionLoading}
-                      className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 disabled:opacity-50"
-                    >
-                      {actionLoading ? "Removing..." : "Remove Item"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Add New Item Modal */}
-            {showAddModal && (
-              <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-                <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col">
-                  <div className="p-6 border-b border-gray-200 flex items-center justify-between">
-                    <h3 className="text-xl font-bold text-gray-900">
-                      Add New Item
-                    </h3>
-                    <button
-                      onClick={() => setShowAddModal(false)}
-                      className="text-gray-400 hover:text-gray-600"
-                    >
-                      <X className="w-6 h-6" />
-                    </button>
-                  </div>
-
-                  <div className="overflow-y-auto flex-1">
-                    <div className="p-6 space-y-6">
-                      <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
-                        <p className="text-sm text-blue-800">
-                          Add a new item to your inventory. Fill in all required
-                          fields marked with *.
-                        </p>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                        <div>
-                          <label className="block text-sm font-medium text-gray-700 mb-2">
-                            Item ID *
-                          </label>
-                          <div className="flex gap-2 items-center">
-                            <select
-                              value={itemIdPrefix}
-                              onChange={(e) => {
-                                const newPrefix = e.target.value as
-                                  | "JMS"
-                                  | "GYM-S";
-                                setItemIdPrefix(newPrefix);
-                                checkItemIdExists(
-                                  newPrefix,
-                                  itemIdNumber,
-                                  itemIdLetter,
-                                );
-                              }}
-                              className="px-3 py-1.5 border-2 border-gray-300 bg-white rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-[#4A89B0] font-semibold text-gray-900 cursor-pointer transition-colors hover:border-gray-400"
-                            >
-                              <option value="JMS">JMS</option>
-                              <option value="GYM-S">GYM-S</option>
-                            </select>
-                            <input
-                              type="text"
-                              value={itemIdNumber}
-                              onChange={(e) => {
-                                const value = e.target.value;
-                                if (value === "" || /^\d{0,3}$/.test(value)) {
-                                  setItemIdNumber(value);
-                                  checkItemIdExists(
-                                    itemIdPrefix,
-                                    value,
-                                    itemIdLetter,
-                                  );
-                                }
-                              }}
-                              placeholder="000"
-                              maxLength={3}
-                              className="w-20 px-3 py-1.5 border-2 border-gray-300 bg-white rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-[#4A89B0] text-center font-semibold text-gray-900 transition-colors hover:border-gray-400"
-                            />
-                            <input
-                              type="text"
-                              value={itemIdLetter}
-                              onChange={(e) => {
-                                const value = e.target.value
-                                  .toUpperCase()
-                                  .slice(0, 1);
-                                if (value === "" || /^[A-Z]$/.test(value)) {
-                                  setItemIdLetter(value);
-                                  checkItemIdExists(
-                                    itemIdPrefix,
-                                    itemIdNumber,
-                                    value,
-                                  );
-                                }
-                              }}
-                              placeholder="A"
-                              maxLength={1}
-                              className="w-12 px-3 py-1.5 border-2 border-gray-300 bg-white rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-[#4A89B0] text-center font-semibold text-gray-900 transition-colors hover:border-gray-400 uppercase"
-                            />
-                            <span className="text-sm text-gray-500 font-mono bg-gray-100 px-3 py-1.5 rounded-lg">
-                              →{" "}
-                              {buildItemNo(
-                                itemIdPrefix,
-                                itemIdNumber,
-                                itemIdLetter,
-                              )}
-                            </span>
-                          </div>
-                          {itemIdExists && (
-                            <p className="text-xs text-red-600 mt-1 font-medium">
-                              ⚠ Item ID{" "}
-                              {itemIdPrefix === "JMS"
-                                ? `JMS${itemIdNumber}${itemIdLetter.toUpperCase()}`
-                                : `GYM-S-${itemIdNumber}${itemIdLetter.toUpperCase()}`}{" "}
-                              already exists
-                            </p>
-                          )}
-                        </div>
-
-                        <div>
-                          <label className="block text-sm font-medium text-gray-700 mb-2">
-                            Unit *
-                          </label>
-                          <div className="flex gap-2">
-                            <select
-                              value={newItem.unit_id}
-                              onChange={(e) =>
-                                setNewItem({
-                                  ...newItem,
-                                  unit_id: e.target.value,
-                                })
-                              }
-                              className="flex-1 px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                            >
-                              <option value="">Select a unit...</option>
-                              {availableUnits
-                                .filter(
-                                  (unit) => unit.name.toLowerCase() !== "unit",
-                                )
-                                .map((unit) => (
-                                  <option key={unit.pkid} value={unit.pkid}>
-                                    {unit.name}
-                                  </option>
-                                ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => setShowAddUnitModal(true)}
-                              className="px-4 py-2 bg-[#4A89B0] text-white rounded-lg hover:bg-[#3776A0] transition-colors flex items-center justify-center"
-                              title="Add new unit"
-                            >
-                              <Plus className="w-5 h-5" />
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="md:col-span-2">
-                          <label className="block text-sm font-medium text-gray-700 mb-2">
-                            Item Name *
-                          </label>
-                          <input
-                            type="text"
-                            value={newItem.description}
-                            onChange={(e) => {
-                              setNewItem({
-                                ...newItem,
-                                description: e.target.value,
-                              });
-                              checkItemNameExists(e.target.value);
-                            }}
-                            placeholder="e.g., Whiteboard Marker"
-                            className={`w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent ${
-                              itemNameExists
-                                ? "border-red-500 focus:ring-red-500"
-                                : "border-gray-300"
-                            }`}
-                          />
-                          {itemNameExists && (
-                            <p className="text-red-500 text-sm mt-1">
-                              ⚠ An item with this name already exists
-                            </p>
-                          )}
-                        </div>
-
-                        <div>
-                          <label className="block text-sm font-medium text-gray-700 mb-2">
-                            Initial Stock *
-                          </label>
-                          <input
-                            type="text"
-                            value={newItem.remaining_stock}
-                            onChange={(e) => {
-                              const value = e.target.value;
-                              if (
-                                value === "" ||
-                                (/^\d+$/.test(value) && parseInt(value) >= 0)
-                              ) {
-                                const initialStock =
-                                  value === "" ? 0 : parseInt(value);
-                                const critical = Math.ceil(initialStock * 0.1);
-                                const threshold = Math.ceil(initialStock * 0.3);
-
-                                setNewItem({
-                                  ...newItem,
-                                  remaining_stock:
-                                    value === "" ? "" : initialStock,
-                                  critical_stock: critical,
-                                  stock_threshold: threshold,
-                                });
-                              }
-                            }}
-                            placeholder="0"
-                            className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-sm font-medium text-gray-700 mb-2">
-                            <span className="flex items-center gap-2">
-                              Critical Stock (Emergency Floor) *
-                              <span title="Absolute minimum - items must never go below this level">
-                                <Info className="w-4 h-4 text-gray-400" />
-                              </span>
-                            </span>
-                          </label>
-                          <input
-                            type="text"
-                            value={newItem.critical_stock}
-                            readOnly
-                            placeholder="0"
-                            className="w-full px-4 py-2 border border-gray-200 rounded-lg bg-gray-100 cursor-not-allowed text-gray-500"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-sm font-medium text-gray-700 mb-2">
-                            <span className="flex items-center gap-2">
-                              Stock Threshold (Early Warning) *
-                              <span title="Alert threshold - triggers early warning notifications">
-                                <Info className="w-4 h-4 text-gray-400" />
-                              </span>
-                            </span>
-                          </label>
-                          <input
-                            type="text"
-                            value={newItem.stock_threshold}
-                            readOnly
-                            placeholder="0"
-                            className="w-full px-4 py-2 border border-gray-200 rounded-lg bg-gray-100 cursor-not-allowed text-gray-500"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="p-6 border-t border-gray-200 flex gap-3">
-                    <button
-                      onClick={() => setShowAddModal(false)}
-                      className="flex-1 px-6 py-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={handleAddItem}
-                      disabled={actionLoading}
-                      className="flex-1 px-6 py-2 bg-[#4A89B0] text-white rounded-lg hover:bg-[#3776A0] transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
-                    >
-                      <Plus className="w-5 h-5" />
-                      {actionLoading ? "Adding..." : "Add Item to Inventory"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Edit Item Modal */}
-            {showEditModal && editingItem && (
-              <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-                <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full">
-                  <div className="p-6 border-b border-gray-200 flex items-center justify-between">
-                    <h3 className="text-xl font-bold text-gray-900">
-                      Edit Item: {editingItem.description}
-                    </h3>
-                    <button
-                      onClick={() => {
-                        setShowEditModal(false);
-                        setEditingItem(null);
-                        setEditOriginalItemNo("");
-                      }}
-                      className="text-gray-400 hover:text-gray-600"
-                    >
-                      <X className="w-6 h-6" />
-                    </button>
-                  </div>
-
-                  <div className="p-6 space-y-6">
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">
-                          Item ID *
-                        </label>
-                        <div className="flex gap-2 items-center">
-                          <select
-                            value={itemIdPrefix}
-                            onChange={(e) => {
-                              const newPrefix = e.target.value as
-                                | "JMS"
-                                | "GYM-S";
-                              setItemIdPrefix(newPrefix);
-                              checkItemIdExists(
-                                newPrefix,
-                                itemIdNumber,
-                                itemIdLetter,
-                                editOriginalItemNo,
-                              );
-                            }}
-                            className="px-3 py-1.5 border-2 border-gray-300 bg-white rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-[#4A89B0] font-semibold text-gray-900 cursor-pointer transition-colors hover:border-gray-400"
-                          >
-                            <option value="JMS">JMS</option>
-                            <option value="GYM-S">GYM-S</option>
-                          </select>
-                          <input
-                            type="text"
-                            value={itemIdNumber}
-                            onChange={(e) => {
-                              const value = e.target.value;
-                              if (value === "" || /^\d{0,3}$/.test(value)) {
-                                setItemIdNumber(value);
-                                checkItemIdExists(
-                                  itemIdPrefix,
-                                  value,
-                                  itemIdLetter,
-                                  editOriginalItemNo,
-                                );
-                              }
-                            }}
-                            maxLength={3}
-                            placeholder="000"
-                            className="w-20 px-3 py-1.5 border-2 border-gray-300 bg-white rounded-lg text-center focus:ring-2 focus:ring-[#4A89B0] focus:border-[#4A89B0] text-sm"
-                          />
-                          <input
-                            type="text"
-                            value={itemIdLetter}
-                            onChange={(e) => {
-                              const value = e.target.value
-                                .toUpperCase()
-                                .slice(0, 1);
-                              if (value === "" || /^[A-Z]$/.test(value)) {
-                                setItemIdLetter(value);
-                                checkItemIdExists(
-                                  itemIdPrefix,
-                                  itemIdNumber,
-                                  value,
-                                  editOriginalItemNo,
-                                );
-                              }
-                            }}
-                            maxLength={1}
-                            placeholder="A"
-                            className="w-12 px-3 py-1.5 border-2 border-gray-300 bg-white rounded-lg text-center focus:ring-2 focus:ring-[#4A89B0] focus:border-[#4A89B0] text-sm uppercase"
-                          />
-                          <span className="text-sm text-gray-500 font-mono bg-gray-100 px-3 py-1.5 rounded-lg">
-                            →{" "}
-                            {buildItemNo(
-                              itemIdPrefix,
-                              itemIdNumber,
-                              itemIdLetter,
-                            )}
-                          </span>
-                        </div>
-                        {itemIdExists && (
-                          <p className="text-xs text-red-600 mt-1 font-medium">
-                            ⚠ Item ID{" "}
-                            {buildItemNo(
-                              itemIdPrefix,
-                              itemIdNumber,
-                              itemIdLetter,
-                            )}{" "}
-                            already exists
-                          </p>
+      {error && <div className="mb-4"><ErrorBox message={error} onRetry={load} /></div>}
+      {!items ? (
+        <Loading />
+      ) : shown.length === 0 ? (
+        <Card><Empty>No items match.</Empty></Card>
+      ) : (
+        <Card className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-gray-50 text-gray-600">
+              <tr>
+                <th className="text-left font-medium px-4 py-2">Code</th>
+                <th className="text-left font-medium px-3 py-2">Description</th>
+                <th className="text-left font-medium px-3 py-2">Section</th>
+                <th className="text-left font-medium px-3 py-2">Type</th>
+                <th className="text-right font-medium px-3 py-2">On hand</th>
+                <th className="text-right font-medium px-3 py-2">Reorder at</th>
+                <th className="text-right font-medium px-3 py-2">Unit cost</th>
+                <th className="text-right font-medium px-4 py-2">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {shown.map((i) => {
+                const low = i.stock_threshold != null && i.on_hand <= i.stock_threshold;
+                const critical = i.critical_stock != null && i.on_hand <= i.critical_stock;
+                return (
+                  <tr key={i.id} className={i.is_active ? "" : "bg-gray-50 text-gray-500"} data-testid={`item-${i.item_code}`}>
+                    <td className="px-4 py-2 font-mono text-xs whitespace-nowrap">{i.item_code}</td>
+                    <td className="px-3 py-2">
+                      {i.description}
+                      {!i.is_active && <span className="ml-2 text-xs px-1.5 rounded bg-gray-200">archived</span>}
+                      {i.office_staff_may_request && <span className="ml-2 text-xs text-gray-500" title="Office staff may request this">· office staff</span>}
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap">{i.facility_code ?? <span className="text-amber-700">none</span>}</td>
+                    <td className="px-3 py-2 capitalize">{i.item_type}</td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                      <span className={`font-semibold ${critical ? "text-red-700" : low ? "text-amber-700" : "text-gray-900"}`} data-testid={`onhand-${i.item_code}`}>
+                        {i.on_hand}
+                      </span>{" "}
+                      <span className="text-gray-500">{i.unit_name ?? ""}</span>
+                      {i.qty_out_on_loan > 0 && <div className="text-xs text-blue-700">+{i.qty_out_on_loan} lent out</div>}
+                    </td>
+                    <td className="px-3 py-2 text-right">{i.stock_threshold ?? "–"}</td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap">{i.unit_cost != null ? `₱${Number(i.unit_cost).toFixed(2)}` : "–"}</td>
+                    <td className="px-4 py-2">
+                      <div className="flex justify-end gap-1">
+                        <IconBtn label="Edit" onClick={() => setDialog({ kind: "edit", item: i })}><Pencil className="w-4 h-4" /></IconBtn>
+                        {i.is_active && <IconBtn label="Record delivery" onClick={() => setDialog({ kind: "delivery", item: i })}><Truck className="w-4 h-4" /></IconBtn>}
+                        {i.is_active && <IconBtn label="Adjust" onClick={() => setDialog({ kind: "adjust", item: i })}><SlidersHorizontal className="w-4 h-4" /></IconBtn>}
+                        {i.is_active && <IconBtn label="Stock count" onClick={() => setDialog({ kind: "count", item: i })}><ClipboardCheck className="w-4 h-4" /></IconBtn>}
+                        <IconBtn label="History" onClick={() => setDialog({ kind: "history", item: i })}><History className="w-4 h-4" /></IconBtn>
+                        {i.is_active ? (
+                          <IconBtn label="Archive" onClick={() => setDialog({ kind: "archive", item: i })}><Archive className="w-4 h-4" /></IconBtn>
+                        ) : (
+                          <IconBtn label="Restore" onClick={async () => {
+                            try { await api.restoreItem(i.id); toast.success(`${i.item_code} restored.`); load(); }
+                            catch (e) { toast.error(errorMessage(e)); }
+                          }}><ArchiveRestore className="w-4 h-4" /></IconBtn>
                         )}
                       </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <div className="px-4 py-2 text-xs text-gray-500 border-t">{shown.length} of {items.length} items</div>
+        </Card>
+      )}
 
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">
-                          Unit
-                        </label>
-                        <select
-                          value={editingItem.unit_id}
-                          onChange={(e) =>
-                            setEditingItem({
-                              ...editingItem,
-                              unit_id: e.target.value,
-                            })
-                          }
-                          className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0]"
-                        >
-                          {availableUnits
-                            .filter(
-                              (unit) => unit.name.toLowerCase() !== "unit",
-                            )
-                            .map((unit) => (
-                              <option key={unit.pkid} value={unit.pkid}>
-                                {unit.name}
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">
-                          Current Stock
-                        </label>
-                        <input
-                          type="text"
-                          value={editingItem.remaining_stock}
-                          onChange={(e) => {
-                            const value = e.target.value;
-                            if (
-                              value === "" ||
-                              (/^\d+$/.test(value) && parseInt(value) >= 0)
-                            ) {
-                              const newStock =
-                                value === "" ? "" : parseInt(value);
-
-                              // Auto-calculate thresholds based on the adjusted stock
-                              const critical =
-                                newStock === ""
-                                  ? ""
-                                  : Math.ceil(newStock * 0.1);
-                              const threshold =
-                                newStock === ""
-                                  ? ""
-                                  : Math.ceil(newStock * 0.3);
-
-                              setEditingItem({
-                                ...editingItem,
-                                remaining_stock: newStock,
-                                critical_stock: critical,
-                                stock_threshold: threshold,
-                              });
-                            }
-                          }}
-                          className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4A89B0]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">
-                          <span className="flex items-center gap-1">
-                            Critical Stock
-                            <span title="Automatically calculated as 10% of current stock">
-                              <Info className="w-3 h-3 text-gray-400" />
-                            </span>
-                          </span>
-                        </label>
-                        <input
-                          type="text"
-                          value={editingItem.critical_stock ?? ""}
-                          readOnly
-                          placeholder="0"
-                          className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg bg-gray-100 text-gray-500 cursor-not-allowed focus:outline-none"
-                        />
-                      </div>
-
-                      <div className="md:col-span-2">
-                        <label className="block text-sm font-medium text-gray-700 mb-2">
-                          <span className="flex items-center gap-1">
-                            Stock Threshold
-                            <span title="Automatically calculated as 30% of current stock">
-                              <Info className="w-3 h-3 text-gray-400" />
-                            </span>
-                          </span>
-                        </label>
-                        <input
-                          type="text"
-                          value={editingItem.stock_threshold ?? ""}
-                          readOnly
-                          placeholder="0"
-                          className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg bg-gray-100 text-gray-500 cursor-not-allowed focus:outline-none"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="p-6 border-t border-gray-200 flex gap-3">
-                    <button
-                      onClick={() => {
-                        if (editingItem) {
-                          setDeleteTarget({
-                            ...editingItem,
-                            remaining_stock:
-                              typeof editingItem.remaining_stock === "string"
-                                ? parseInt(editingItem.remaining_stock) || 0
-                                : editingItem.remaining_stock,
-                            critical_stock:
-                              typeof editingItem.critical_stock === "string"
-                                ? parseInt(editingItem.critical_stock) || 0
-                                : editingItem.critical_stock,
-                            stock_threshold:
-                              typeof editingItem.stock_threshold === "string"
-                                ? parseInt(editingItem.stock_threshold) || 0
-                                : editingItem.stock_threshold,
-                          } as InventoryItem);
-                          setShowDeleteModal(true);
-                          setShowEditModal(false);
-                        }
-                      }}
-                      className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 flex items-center justify-center gap-2 transition-colors"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      Delete
-                    </button>
-                    <button
-                      onClick={() => {
-                        setShowEditModal(false);
-                        setEditingItem(null);
-                        setEditOriginalItemNo("");
-                      }}
-                      className="flex-1 px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={handleEditItem}
-                      disabled={actionLoading}
-                      className="flex-1 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 flex items-center justify-center gap-2 disabled:opacity-50"
-                    >
-                      <Save className="w-4 h-4" />
-                      {actionLoading ? "Saving..." : "Save Changes"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Add New Unit Modal */}
-            {showAddUnitModal && (
-              <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-                <div className="bg-white rounded-xl shadow-2xl max-w-md w-full">
-                  <div className="p-6 border-b border-gray-200 flex items-center justify-between">
-                    <h3 className="text-xl font-bold text-gray-900">
-                      Add New Unit
-                    </h3>
-                    <button
-                      onClick={() => {
-                        setShowAddUnitModal(false);
-                        setNewUnitName("");
-                        setUnitNameExists(false);
-                      }}
-                      className="text-gray-400 hover:text-gray-600"
-                    >
-                      <X className="w-6 h-6" />
-                    </button>
-                  </div>
-                  <div className="p-6 space-y-4">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
-                        Unit Name *
-                      </label>
-                      <input
-                        type="text"
-                        value={newUnitName}
-                        onChange={(e) => {
-                          setNewUnitName(e.target.value);
-                          checkUnitNameExists(e.target.value);
-                        }}
-                        placeholder="e.g., pcs, box, liter, kg"
-                        onKeyDown={(e) => {
-                          if (
-                            e.key === "Enter" &&
-                            !unitNameExists &&
-                            newUnitName.trim()
-                          ) {
-                            handleAddNewUnit();
-                          }
-                        }}
-                        className={`w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-[#4A89B0] focus:border-transparent ${
-                          unitNameExists
-                            ? "border-red-500 focus:ring-red-500"
-                            : "border-gray-300"
-                        }`}
-                        autoFocus
-                      />
-                    </div>
-                    {unitNameExists && (
-                      <p className="text-red-600 text-sm font-medium">
-                        ⚠ Unit "{newUnitName}" already exists
-                      </p>
-                    )}
-                    <p className="text-xs text-gray-500">
-                      Enter a short unit name (e.g., pcs for pieces, box, liter,
-                      kg)
-                    </p>
-                  </div>
-                  <div className="p-6 border-t border-gray-200 flex gap-3">
-                    <button
-                      onClick={() => {
-                        setShowAddUnitModal(false);
-                        setNewUnitName("");
-                        setUnitNameExists(false);
-                      }}
-                      className="flex-1 px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={handleAddNewUnit}
-                      disabled={
-                        actionLoading || !newUnitName.trim() || unitNameExists
-                      }
-                      className="flex-1 px-4 py-2 bg-[#4A89B0] text-white rounded-lg hover:bg-[#3776A0] transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-                    >
-                      <Plus className="w-5 h-5" />
-                      {actionLoading ? "Adding..." : "Add Unit"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      </main>
+      {dialog?.kind === "edit" && (
+        <ItemDialog item={dialog.item} units={units} facilities={facilities} onClose={close} onDone={done}
+          onUnitAdded={(u) => setUnits((list) => [...list, u].sort((a, b) => a.name.localeCompare(b.name)))} />
+      )}
+      {dialog?.kind === "delivery" && <DeliveryDialog item={dialog.item} onClose={close} onDone={done} />}
+      {dialog?.kind === "adjust" && <AdjustDialog item={dialog.item} onClose={close} onDone={done} />}
+      {dialog?.kind === "count" && <CountDialog item={dialog.item} onClose={close} onDone={done} />}
+      {dialog?.kind === "history" && <HistoryDialog item={dialog.item} onClose={close} />}
+      {dialog?.kind === "archive" && <ArchiveDialog item={dialog.item} onClose={close} onDone={done} />}
     </div>
+  );
+}
+
+function IconBtn({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button onClick={onClick} title={label} aria-label={label} className="p-1.5 rounded-md text-gray-600 hover:bg-gray-100 hover:text-[#3776A0]">
+      {children}
+    </button>
+  );
+}
+
+/** Shared submit/busy/error handling for the small dialogs. */
+function useAction(onDone: () => void) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const run = async (fn: () => Promise<string>) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      toast.success(await fn());
+      onDone();
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, err, run };
+}
+
+// ---------------------------------------------------------------------------
+function ItemDialog({ item, units, facilities, onClose, onDone, onUnitAdded }: {
+  item: Item | null; units: Unit[]; facilities: Facility[];
+  onClose: () => void; onDone: () => void; onUnitAdded: (u: Unit) => void;
+}) {
+  const [f, setF] = useState({
+    item_code: item?.item_code ?? "",
+    description: item?.description ?? "",
+    unit_id: item?.unit_id ?? "",
+    facility_id: item ? item.facility_id ?? "" : facilities[0]?.id ?? "",
+    item_type: (item?.item_type ?? "consumable") as ItemType,
+    unit_cost: item?.unit_cost != null ? String(item.unit_cost) : "",
+    critical_stock: item?.critical_stock != null ? String(item.critical_stock) : "",
+    stock_threshold: item?.stock_threshold != null ? String(item.stock_threshold) : "",
+    office_staff_may_request: item?.office_staff_may_request ?? false,
+    initial_count: "",
+  });
+  const [newUnit, setNewUnit] = useState<string | null>(null);
+  const { busy, err, run } = useAction(onDone);
+  const set = (patch: Partial<typeof f>) => setF((s) => ({ ...s, ...patch }));
+
+  const cost = f.unit_cost.trim() === "" ? null : Number(f.unit_cost);
+  const crit = f.critical_stock.trim() === "" ? null : toInt(f.critical_stock);
+  const thr = f.stock_threshold.trim() === "" ? null : toInt(f.stock_threshold);
+  const init = f.initial_count.trim() === "" ? null : toInt(f.initial_count);
+  const invalid =
+    !f.item_code.trim() || !f.description.trim() ||
+    (cost !== null && (Number.isNaN(cost) || cost < 0)) ||
+    (f.critical_stock.trim() !== "" && (crit === null || crit < 0)) ||
+    (f.stock_threshold.trim() !== "" && (thr === null || thr < 0)) ||
+    (f.initial_count.trim() !== "" && (init === null || init < 0));
+
+  const save = () =>
+    run(async () => {
+      const input: ItemInput = {
+        item_code: f.item_code.trim(),
+        description: f.description.trim(),
+        unit_id: f.unit_id || null,
+        facility_id: f.facility_id || null,
+        item_type: f.item_type,
+        unit_cost: cost,
+        critical_stock: crit,
+        stock_threshold: thr,
+        office_staff_may_request: f.office_staff_may_request,
+        initial_count: init,
+      };
+      await api.saveItem(item?.id ?? null, input);
+      return item ? `${input.item_code} saved.` : `${input.item_code} added.`;
+    });
+
+  const addUnit = async () => {
+    if (!newUnit?.trim()) return;
+    try {
+      const id = await api.addUnit(newUnit.trim());
+      onUnitAdded({ id, name: newUnit.trim() });
+      set({ unit_id: id });
+      setNewUnit(null);
+    } catch (e) {
+      toast.error(errorMessage(e));
+    }
+  };
+
+  return (
+    <Modal
+      title={item ? `Edit ${item.item_code}` : "Add item"}
+      onClose={onClose}
+      footer={
+        <>
+          <button className={btnSecondary} onClick={onClose} disabled={busy}>Cancel</button>
+          <button className={btnPrimary} onClick={save} disabled={busy || invalid}>{busy ? "Saving…" : "Save"}</button>
+        </>
+      }
+    >
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <div className="grid sm:grid-cols-2 gap-3">
+        <Field label="Item code">
+          <input className={inputCls} value={f.item_code} onChange={(e) => set({ item_code: e.target.value.toUpperCase() })} />
+        </Field>
+        <Field label="Section">
+          <select className={inputCls} value={f.facility_id} onChange={(e) => set({ facility_id: e.target.value })}>
+            {facilities.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            <option value="">No section (not requestable)</option>
+          </select>
+        </Field>
+        <div className="sm:col-span-2">
+          <Field label="Description">
+            <input className={inputCls} value={f.description} onChange={(e) => set({ description: e.target.value })} />
+          </Field>
+        </div>
+        <Field label="Unit">
+          {newUnit === null ? (
+            <div className="flex gap-2">
+              <select className={inputCls} value={f.unit_id} onChange={(e) => set({ unit_id: e.target.value })}>
+                <option value="">None</option>
+                {units.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+              </select>
+              <button type="button" className={btnSecondary} onClick={() => setNewUnit("")} title="Add a unit">+</button>
+            </div>
+          ) : (
+            <div className="flex gap-2">
+              <input className={inputCls} placeholder="New unit, e.g. ream" value={newUnit} onChange={(e) => setNewUnit(e.target.value)} autoFocus />
+              <button type="button" className={btnPrimary} onClick={addUnit}>Add</button>
+              <button type="button" className={btnSecondary} onClick={() => setNewUnit(null)}>×</button>
+            </div>
+          )}
+        </Field>
+        <Field label="Type" hint={item && item.qty_out_on_loan > 0 ? "Can't change while some are lent out." : undefined}>
+          <select className={inputCls} value={f.item_type} onChange={(e) => set({ item_type: e.target.value as ItemType })}
+            disabled={!!item && item.qty_out_on_loan > 0}>
+            <option value="consumable">Consumable (used up)</option>
+            <option value="borrowable">Borrowable (comes back)</option>
+          </select>
+        </Field>
+        <Field label="Unit cost (₱)">
+          <input className={inputCls} inputMode="decimal" value={f.unit_cost} onChange={(e) => set({ unit_cost: e.target.value })} />
+        </Field>
+        <Field label="Reorder at" hint="Shown as low stock at or below this.">
+          <input className={inputCls} inputMode="numeric" value={f.stock_threshold} onChange={(e) => set({ stock_threshold: e.target.value })} />
+        </Field>
+        <Field label="Critical at">
+          <input className={inputCls} inputMode="numeric" value={f.critical_stock} onChange={(e) => set({ critical_stock: e.target.value })} />
+        </Field>
+        {!item && (
+          <Field label="Starting count" hint="What's on the shelf now. Recorded as the opening balance.">
+            <input className={inputCls} inputMode="numeric" value={f.initial_count} onChange={(e) => set({ initial_count: e.target.value })} />
+          </Field>
+        )}
+        <label className="sm:col-span-2 flex items-center gap-2 text-sm text-gray-700">
+          <input type="checkbox" checked={f.office_staff_may_request} onChange={(e) => set({ office_staff_may_request: e.target.checked })} />
+          Office staff may request this (not only the full-access departments)
+        </label>
+      </div>
+      {item && <p className="text-xs text-gray-500 mt-3">Stock on hand isn't edited here. Use Delivery, Adjust or Stock count so the change is recorded.</p>}
+    </Modal>
+  );
+}
+
+function DeliveryDialog({ item, onClose, onDone }: { item: Item; onClose: () => void; onDone: () => void }) {
+  const [qty, setQty] = useState("");
+  const [when, setWhen] = useState("");
+  const [note, setNote] = useState("");
+  const { busy, err, run } = useAction(onDone);
+  const q = toInt(qty);
+  return (
+    <Modal title={`Delivery: ${item.item_code}`} onClose={onClose}
+      footer={<>
+        <button className={btnSecondary} onClick={onClose} disabled={busy}>Cancel</button>
+        <button className={btnPrimary} disabled={busy || !q || q <= 0}
+          onClick={() => run(async () => {
+            const after = await api.recordDelivery(item.id, q!, when ? manilaLocalToIso(when) : null, note.trim() || null);
+            return `Delivery recorded. ${item.item_code} now ${after}.`;
+          })}>{busy ? "Saving…" : "Record delivery"}</button>
+      </>}>
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <p className="text-sm text-gray-600 mb-3">{item.description}. On hand now: <strong>{item.on_hand}</strong> {item.unit_name ?? ""}</p>
+      <div className="grid gap-3">
+        <Field label="Quantity received"><input className={inputCls} inputMode="numeric" value={qty} onChange={(e) => setQty(e.target.value)} autoFocus /></Field>
+        <Field label="Received on" hint="Leave blank for now. Can be in the past, not the future.">
+          <input type="datetime-local" className={inputCls} value={when} onChange={(e) => setWhen(e.target.value)} />
+        </Field>
+        <Field label="Note (optional)" hint="e.g. supplier or DR number"><input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} /></Field>
+      </div>
+    </Modal>
+  );
+}
+
+function AdjustDialog({ item, onClose, onDone }: { item: Item; onClose: () => void; onDone: () => void }) {
+  const [dir, setDir] = useState<"remove" | "add">("remove");
+  const [qty, setQty] = useState("");
+  const [reason, setReason] = useState("");
+  const { busy, err, run } = useAction(onDone);
+  const q = toInt(qty);
+  const change = q ? (dir === "remove" ? -q : q) : 0;
+  return (
+    <Modal title={`Adjust: ${item.item_code}`} onClose={onClose}
+      footer={<>
+        <button className={btnSecondary} onClick={onClose} disabled={busy}>Cancel</button>
+        <button className={btnPrimary} disabled={busy || !q || q <= 0 || !reason.trim() || item.on_hand + change < 0}
+          onClick={() => run(async () => {
+            const after = await api.adjustStock(item.id, change, reason.trim());
+            return `Adjusted. ${item.item_code} now ${after}.`;
+          })}>{busy ? "Saving…" : "Save adjustment"}</button>
+      </>}>
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <p className="text-sm text-gray-600 mb-3">For damage, loss, or a correction. On hand now: <strong>{item.on_hand}</strong></p>
+      <div className="grid gap-3">
+        <div className="flex gap-2">
+          <button className={dir === "remove" ? btnPrimary : btnSecondary} onClick={() => setDir("remove")}>Remove</button>
+          <button className={dir === "add" ? btnPrimary : btnSecondary} onClick={() => setDir("add")}>Add</button>
+        </div>
+        <Field label="Quantity"><input className={inputCls} inputMode="numeric" value={qty} onChange={(e) => setQty(e.target.value)} autoFocus /></Field>
+        <Field label="Reason (required)"><input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+        {q ? <p className="text-sm">New on hand: <strong className={item.on_hand + change < 0 ? "text-red-700" : ""}>{item.on_hand + change}</strong></p> : null}
+      </div>
+    </Modal>
+  );
+}
+
+function CountDialog({ item, onClose, onDone }: { item: Item; onClose: () => void; onDone: () => void }) {
+  const [counted, setCounted] = useState("");
+  const [reason, setReason] = useState("Physical count");
+  const { busy, err, run } = useAction(onDone);
+  const c = toInt(counted);
+  return (
+    <Modal title={`Stock count: ${item.item_code}`} onClose={onClose}
+      footer={<>
+        <button className={btnSecondary} onClick={onClose} disabled={busy}>Cancel</button>
+        <button className={btnPrimary} disabled={busy || c === null || c < 0 || !reason.trim()}
+          onClick={() => run(async () => {
+            const diff = c! - item.on_hand;
+            const after = await api.setStockCount(item.id, c!, reason.trim());
+            return diff === 0
+              ? "Count matches. Nothing changed."
+              : `Count saved (${diff > 0 ? "+" : ""}${diff}). ${item.item_code} now ${after}.`;
+          })}>{busy ? "Saving…" : "Save count"}</button>
+      </>}>
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <p className="text-sm text-gray-600 mb-3">
+        Enter what's on the shelf. The difference from <strong>{item.on_hand}</strong> is recorded as an adjustment.
+        {item.qty_out_on_loan > 0 && <> Don't count the {item.qty_out_on_loan} that are lent out.</>}
+      </p>
+      <div className="grid gap-3">
+        <Field label="Counted"><input className={inputCls} inputMode="numeric" value={counted} onChange={(e) => setCounted(e.target.value)} autoFocus /></Field>
+        <Field label="Reason (required)"><input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+        {c !== null && c >= 0 && <p className="text-sm">Difference: <strong>{c - item.on_hand > 0 ? "+" : ""}{c - item.on_hand}</strong></p>}
+      </div>
+    </Modal>
+  );
+}
+
+function HistoryDialog({ item, onClose }: { item: Item; onClose: () => void }) {
+  const [rows, setRows] = useState<Movement[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    api.itemMovements(item.id, 200).then(setRows).catch((e) => setErr(errorMessage(e)));
+  }, [item.id]);
+  return (
+    <Modal title={`History: ${item.item_code}`} onClose={onClose} wide>
+      <p className="text-sm text-gray-600 mb-3">{item.description}. Every stock change, newest first. On hand now: <strong>{item.on_hand}</strong></p>
+      {err && <ErrorBox message={err} />}
+      {!rows && !err ? <Loading /> : rows && rows.length === 0 ? <Empty>No stock changes yet.</Empty> : rows && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-gray-50 text-gray-600">
+              <tr>
+                <th className="text-left font-medium px-3 py-2">When</th>
+                <th className="text-left font-medium px-3 py-2">What</th>
+                <th className="text-right font-medium px-3 py-2">Change</th>
+                <th className="text-left font-medium px-3 py-2">Details</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {rows.map((m) => (
+                <tr key={m.id}>
+                  <td className="px-3 py-2 whitespace-nowrap">{formatDateTime(m.occurred_at)}</td>
+                  <td className="px-3 py-2">{MOVEMENT_LABEL[m.kind]}</td>
+                  <td className={`px-3 py-2 text-right font-semibold ${m.qty_change < 0 ? "text-red-700" : "text-green-700"}`}>
+                    {m.qty_change > 0 ? "+" : ""}{m.qty_change}
+                  </td>
+                  <td className="px-3 py-2 text-gray-600">
+                    {m.ref_no && <span className="mr-2">{m.ref_no} · {m.requester_name}</span>}
+                    {m.reason}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function ArchiveDialog({ item, onClose, onDone }: { item: Item; onClose: () => void; onDone: () => void }) {
+  const { busy, err, run } = useAction(onDone);
+  return (
+    <Modal title={`Archive ${item.item_code}?`} onClose={onClose}
+      footer={<>
+        <button className={btnSecondary} onClick={onClose} disabled={busy}>Cancel</button>
+        <button className={btnDanger} disabled={busy} onClick={() => run(async () => {
+          await api.archiveItem(item.id);
+          return `${item.item_code} archived.`;
+        })}>{busy ? "Archiving…" : "Archive"}</button>
+      </>}>
+      {err && <div className="mb-3"><ErrorBox message={err} /></div>}
+      <p className="text-sm text-gray-700">
+        {item.description} will disappear from the request page and can't be issued. Its history stays, and you can restore it any time.
+      </p>
+    </Modal>
   );
 }

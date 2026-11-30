@@ -92,9 +92,9 @@ begin
   exception when insufficient_privilege then null; end;
   begin perform public.adjust_stock(pg_temp.item('JMS010'), 5, 'x'); raise exception 'FAIL non-admin adjusted stock';
   exception when insufficient_privilege then null; end;
-  begin update public.items set description = 'x' where item_code = 'JMS010';
+  begin update public.items set description = 'x' where item_code = 'JMS010';   -- RLS: 0 rows (Phase 1) or no privilege (Phase 2)
     get diagnostics n = row_count; if n <> 0 then raise exception 'FAIL non-admin edited an item'; end if;
-  end;
+  exception when insufficient_privilege then null; end;
   perform set_config('role', 'postgres', true);
 
   perform pg_temp.as_admin();
@@ -125,14 +125,14 @@ begin
   if v_ref !~ '^FL-\d{4}-\d{6}$' then raise exception 'FAIL ref_no %', v_ref; end if;
   perform set_config('fl.req1', v_id::text, false);
 
-  begin perform public.submit_request('A', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 201)), p_contact_no => '1');
+  begin perform public.submit_request('A', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 201)), p_contact_no => '1', p_department => 'Utility worker');
     raise exception 'FAIL more than on hand accepted';
   exception when invalid_parameter_value then null; end;
-  begin perform public.submit_request('A', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 0)), p_contact_no => '1');
+  begin perform public.submit_request('A', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 0)), p_contact_no => '1', p_department => 'Utility worker');
     raise exception 'FAIL qty 0 accepted';
   exception when invalid_parameter_value then null; end;
   begin perform public.submit_request('A', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1),
-                                                                         jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '1');
+                                                                         jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '1', p_department => 'Utility worker');
     raise exception 'FAIL duplicate line accepted';
   exception when invalid_parameter_value then null; end;
   begin perform public.submit_request('A', 'student', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1),
@@ -142,21 +142,21 @@ begin
   begin perform public.submit_request('A', 'student', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)));
     raise exception 'FAIL student without number accepted';
   exception when invalid_parameter_value then null; end;
-  begin perform public.submit_request('A', 'faculty', '[]'::jsonb, p_contact_no => '1');
+  begin perform public.submit_request('A', 'faculty', '[]'::jsonb, p_contact_no => '1', p_department => 'Utility worker');
     raise exception 'FAIL empty request accepted';
   exception when invalid_parameter_value then null; end;
-  begin perform public.submit_request('A', 'faculty', '[{"item_id":"nope","qty":1}]'::jsonb, p_contact_no => '1');
+  begin perform public.submit_request('A', 'faculty', '[{"item_id":"nope","qty":1}]'::jsonb, p_contact_no => '1', p_department => 'Utility worker');
     raise exception 'FAIL bad item id accepted';
   exception when invalid_parameter_value then null; end;
-  begin perform public.submit_request(' ', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '1');
+  begin perform public.submit_request(' ', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '1', p_department => 'Utility worker');
     raise exception 'FAIL blank name accepted';
   exception when invalid_parameter_value then null; end;
 
   -- rate limit: 5 per hour per contact number
   for n in 1..4 loop
-    perform public.submit_request('Rate', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0001');
+    perform public.submit_request('Rate', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0001', p_department => 'Utility worker');
   end loop;
-  begin perform public.submit_request('Rate', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0001');
+  begin perform public.submit_request('Rate', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0001', p_department => 'Utility worker');
     raise exception 'FAIL 6th request in an hour accepted';
   exception when program_limit_exceeded then null; end;
   perform set_config('role', 'postgres', true);
@@ -247,7 +247,7 @@ declare v_req uuid; v_line uuid;
 begin
   perform pg_temp.as_anon();
   select request_id into v_req from public.submit_request('Maria', 'faculty',
-    jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS010'), 'qty', 70)), p_contact_no => '+63 917 000 0002');
+    jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS010'), 'qty', 70)), p_contact_no => '+63 917 000 0002', p_department => 'Utility worker');
   perform pg_temp.as_admin();
   select id into v_line from public.request_items where request_id = v_req;
   perform public.adjust_stock(pg_temp.item('JMS010'), -10, 'Damaged in storage');   -- 75 -> 65, below 70
@@ -282,8 +282,8 @@ do $$
 declare v_a uuid; v_b uuid;
 begin
   perform pg_temp.as_anon();
-  select request_id into v_a from public.submit_request('Ana', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0003');
-  select request_id into v_b from public.submit_request('Ben', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0004');
+  select request_id into v_a from public.submit_request('Ana', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0003', p_department => 'Utility worker');
+  select request_id into v_b from public.submit_request('Ben', 'faculty', jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 1)), p_contact_no => '+63 917 000 0004', p_department => 'Utility worker');
   perform pg_temp.as_admin();
   begin perform public.reject_request(v_a, '  '); raise exception 'FAIL reject without reason';
   exception when invalid_parameter_value then null; end;
@@ -373,7 +373,7 @@ begin
   select count(*) into n from public.items where item_code = 'JMS003';
   if n <> 0 then raise exception 'FAIL anon sees archived item'; end if;
   begin perform public.submit_request('A', 'faculty', jsonb_build_array(jsonb_build_object('item_id', (select id from public.items where item_code = 'JMS010'), 'qty', 1),
-                                                                         jsonb_build_object('item_id', v_003, 'qty', 1)), p_contact_no => '9');
+                                                                         jsonb_build_object('item_id', v_003, 'qty', 1)), p_contact_no => '9', p_department => 'Utility worker');
     raise exception 'FAIL archived item was requested';
   exception when invalid_parameter_value then null; end;
   perform set_config('role', 'postgres', true);
@@ -382,13 +382,13 @@ begin
   exception when object_not_in_prerequisite_state then null; end;
   perform public.restore_item(pg_temp.item('JMS003'));
 
+  perform set_config('role', 'postgres', true);
   -- rename is a plain edit now: history follows the uuid
   update public.items set item_code = 'JMS003-R', unit_cost = 25 where item_code = 'JMS003';
   if (select count(*) from public.stock_movements where item_id = pg_temp.item('JMS003-R')) < 4 then
     raise exception 'FAIL history lost on rename';
   end if;
   update public.items set item_code = 'JMS003' where item_code = 'JMS003-R';
-  perform set_config('role', 'postgres', true);
   raise notice 'PASS deliveries, adjustments, counts, archive/restore, rename';
 end $$;
 

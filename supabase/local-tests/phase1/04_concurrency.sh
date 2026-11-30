@@ -17,7 +17,7 @@ q "$ADMIN select public.set_stock_count('$item', 10, 'concurrency test')" >/dev/
 
 mkreq() {  # $1 = qty -> prints request_id|request_item_id
   local rid
-  rid=$(q "$ANON select request_id from public.submit_request('Concurrency', 'faculty', jsonb_build_array(jsonb_build_object('item_id', '$item', 'qty', $1)), p_contact_no => 'c-$RANDOM-$RANDOM')" | tail -1)
+  rid=$(q "$ANON select request_id from public.submit_request('Concurrency', 'faculty', jsonb_build_array(jsonb_build_object('item_id', '$item', 'qty', $1)), p_contact_no => 'c-$RANDOM-$RANDOM', p_department => 'Utility worker')" | tail -1)
   echo "$rid|$(q "select id from public.request_items where request_id = '$rid'")"
 }
 approve_sql() {  # $1 request id, $2 line id, $3 qty, $4 sleep seconds

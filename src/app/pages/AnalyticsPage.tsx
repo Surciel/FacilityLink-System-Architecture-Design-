@@ -31,16 +31,10 @@ import {
 import {
   Download,
   Calendar,
-  PackageOpen,
-  LogOut,
-  LayoutDashboard,
-  Inbox,
   Package,
   AlertCircle,
-  BarChart3,
 } from "lucide-react";
 
-import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { supabase } from "../../supabaseClient";
 import { jsPDF } from "jspdf";
@@ -108,19 +102,8 @@ const ForecastTooltip = ({ active, payload, label }: any) => {
 };
 
 export function AnalyticsPage() {
-  const navigate = useNavigate();
   const [showSnapshotModal, setShowSnapshotModal] = useState(false);
   const [reportType, setReportType] = useState<string>("weekly");
-  const [isSidebarExpanded, setIsSidebarExpanded] = useState(() => {
-    if (typeof window === "undefined") return false;
-    const stored = localStorage.getItem("sidebarExpanded");
-    return stored ? JSON.parse(stored) : false;
-  });
-  const [isSidebarPinned, setIsSidebarPinned] = useState(() => {
-    if (typeof window === "undefined") return false;
-    const stored = localStorage.getItem("sidebarPinned");
-    return stored ? JSON.parse(stored) : false;
-  });
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState<string | null>(null);
   const [selectedCategoryDetail, setSelectedCategoryDetail] =
@@ -386,31 +369,9 @@ export function AnalyticsPage() {
   }, [departmentActivity, departmentFilter]);
 
   useEffect(() => {
-    const checkAuth = async () => {
-      const role = localStorage.getItem("facility_link_role");
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (role !== "admin" || !session) {
-        toast.error("Unauthorized access. Please login as admin.");
-        navigate("/admin/login");
-      }
-    };
-    checkAuth();
-  }, [navigate]);
-
-  useEffect(() => {
     fetchAllData();
     fetchDepartmentActivity();
   }, []);
-
-  useEffect(() => {
-    localStorage.setItem("sidebarExpanded", JSON.stringify(isSidebarExpanded));
-  }, [isSidebarExpanded]);
-
-  useEffect(() => {
-    localStorage.setItem("sidebarPinned", JSON.stringify(isSidebarPinned));
-  }, [isSidebarPinned]);
 
   useEffect(() => {
     fetchVelocityDataWithFilters(velocityCategory, velocityPage);
@@ -2300,21 +2261,6 @@ export function AnalyticsPage() {
     }
   };
 
-  const menuItems = [
-    { path: "/admin", icon: LayoutDashboard, label: "Dashboard" },
-    { path: "/admin/inbox", icon: Inbox, label: "Inbox" },
-    { path: "/admin/inventory", icon: PackageOpen, label: "Inventory" },
-    { path: "/admin/analytics", icon: BarChart3, label: "Analytics Report" },
-  ];
-
-  const handleLogout = async () => {
-    await supabase.auth.signOut();
-    localStorage.removeItem("facility_link_role");
-    localStorage.removeItem("facility_link_user");
-    toast.success("Logged out successfully");
-    navigate("/admin/login");
-  };
-
   const consumableOpacity = trendFilter === "borrowable" ? 0.5 : 1;
   const borrowableOpacity = trendFilter === "consumable" ? 0.5 : 1;
 
@@ -2324,65 +2270,8 @@ export function AnalyticsPage() {
   }, [monthlyTrendData]);
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      <header className="bg-white shadow-sm fixed top-0 left-0 right-0 z-30">
-        <div className="flex items-center justify-between px-4 lg:px-6 h-16">
-          <div className="flex items-center gap-3">
-            <div className="bg-[#4A89B0] p-2 rounded-lg">
-              <PackageOpen className="w-6 h-6 text-white" />
-            </div>
-            <h1 className="font-bold text-gray-900 hidden sm:block">
-              FacilityLink: Centralized Inventory System
-            </h1>
-          </div>
-          <button
-            onClick={handleLogout}
-            className="flex items-center gap-2 px-4 py-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-          >
-            <LogOut className="w-5 h-5" />
-            <span className="hidden sm:inline">Logout</span>
-          </button>
-        </div>
-      </header>
-
-      <aside
-        className={`fixed top-16 left-0 bottom-0 bg-white shadow-lg transition-all duration-300 z-20 ${isSidebarExpanded || isSidebarPinned ? "w-64" : "w-20"}`}
-        onMouseEnter={() => !isSidebarPinned && setIsSidebarExpanded(true)}
-        onMouseLeave={() => {
-          setIsSidebarExpanded(false);
-          setIsSidebarPinned(false);
-        }}
-      >
-        <nav className="p-4 space-y-2">
-          {menuItems.map((item) => {
-            const Icon = item.icon;
-            const active = item.path === "/admin/analytics";
-            return (
-              <button
-                key={item.path}
-                onClick={() => {
-                  setIsSidebarPinned(true);
-                  setIsSidebarExpanded(true);
-                  navigate(item.path);
-                }}
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg transition-all ${active ? "bg-[#4A89B0] text-white shadow-md" : "text-gray-700 hover:bg-gray-100"}`}
-              >
-                <Icon className="w-5 h-5 flex-shrink-0" />
-                <span
-                  className={`font-medium whitespace-nowrap transition-opacity duration-300 ${isSidebarExpanded || isSidebarPinned ? "opacity-100" : "opacity-0 w-0 overflow-hidden"}`}
-                >
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-      </aside>
-
-      <main
-        className={`pt-16 transition-all duration-300 ${isSidebarExpanded || isSidebarPinned ? "pl-64" : "pl-20"}`}
-      >
-        <div className="p-4 lg:p-8 space-y-6">
+    <div>
+        <div className="space-y-6">
           <div>
             <h1 className="text-3xl font-bold text-gray-900">
               Analytics & Reports
@@ -3256,7 +3145,6 @@ export function AnalyticsPage() {
             </div>
           </div>
         )}
-      </main>
     </div>
   );
 }

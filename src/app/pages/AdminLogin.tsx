@@ -32,34 +32,23 @@ export function AdminLogin() {
         return;
       }
 
-      // 2. Verify admin role from profiles table
-      const { data: profile, error: profileError } = await supabase
-        .from("profiles")
-        .select("access_role")
-        .eq("user_id", data.user.id)
-        .eq("access_role", "admin")
-        .maybeSingle();
+      // 2. Ask the database whether this account is an admin
+      const { data: isAdmin, error: adminError } = await supabase.rpc("is_admin");
 
-      if (profileError) {
-        console.error("Profile fetch error:", profileError.message);
-        // Sign out if profile check fails
+      if (adminError) {
+        console.error("Admin check error:", adminError.message);
         await supabase.auth.signOut();
         toast.error("Failed to verify admin role");
         setLoading(false);
         return;
       }
 
-      if (!profile) {
-        // Sign out if user is not admin
+      if (!isAdmin) {
         await supabase.auth.signOut();
         toast.error("You do not have admin access");
         setLoading(false);
         return;
       }
-
-      // 3. Store admin role in localStorage for client-side checks
-      localStorage.setItem("facility_link_role", profile.access_role);
-      localStorage.setItem("facility_link_user", data.user.email || "");
 
       // Success sequence
       toast.success("Login successful!");

@@ -1,0 +1,36 @@
+{
+  // Type-checks the screens rewritten in Phase 2 (and what they import).
+  // The older pages (AnalyticsPage, the shadcn ui kit) aren't strict-clean yet,
+  // so they aren't listed here. Run: npx tsc -p tsconfig.json
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "checkJs": false,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "allowImportingTsExtensions": true,
+    "types": ["vite/client"],
+    "paths": { "@/*": ["./src/*"] }
+  },
+  "files": [
+    "src/vite-env.d.ts",
+    "src/lib/api.ts",
+    "src/app/components/admin/ui.tsx",
+    "src/app/pages/AdminLayout.tsx",
+    "src/app/pages/AdminLogin.tsx",
+    "src/app/pages/Dashboard.tsx",
+    "src/app/pages/InboxPage.tsx",
+    "src/app/pages/InventoryPage.tsx",
+    "src/app/pages/LoansPage.tsx",
+    "src/app/pages/PastRequestPage.tsx",
+    "src/app/pages/SettingsPage.tsx",
+    "src/app/pages/UserRequestPage.tsx"
+  ]
+}

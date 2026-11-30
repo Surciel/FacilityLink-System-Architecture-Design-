@@ -46,7 +46,7 @@ Phase 1 only **adds** objects. The old tables (`inventory`, `requests`, `deliver
 | `archive_item`, `restore_item` | admin | Hides an item from the request page and stops new issues of it. Its history stays. |
 | `record_past_request` | admin | "Record past request" for outages (C16): requests that were handed out and written down on paper. They're saved as issued, dated when they really happened, with a required reason, and they record who entered them. **Stock:** a request dated after the cutover count deducts stock (ISSUE rows on the original date), because the items physically left after the count. One dated before the count is history only, because the count already reflects it. Before the cutover has run, the function refuses. |
 
-Admins can still edit item details (code, description, unit, type, cost, thresholds) directly. They can't change `on_hand`, archive an item without the function, or delete an item. The request page (anon) can read only active items, and only the columns it needs (no cost).
+Admins edit item details (code, description, unit, type, cost, thresholds) through `save_item` since Phase 2. They can't change `on_hand`, archive an item without the function, or delete an item. The request page (anon) can read only active items, and only the columns it needs (no cost).
 
 ## Cutover (C14): run on cutover day, not before
 
@@ -87,9 +87,9 @@ To run them: set up the Phase 0 test database (see [PHASE_0_SECURITY_FIXES.md](P
 - **GYMS-- items:** left as they are (see above). Once GSO answers, assigning a facility or type is a one-line admin edit.
 - **What does JMS stand for?** The facility's name is a placeholder ("JMS"); rename it in `facilities`.
 - **Past requests (outage backfill)** follow your rule: a past request deducts stock unless it's dated before the cutover count. One limit: if a *later* stock count (`set_stock_count`) already included an outage, enter that outage before the count. Otherwise it's deducted twice. The admin form is Phase 2.
-- **Rules still kept in the request page, not the database:** faculty see JMS items and students see GYM-S items, and the office-staff item list. Both move into Settings in Phase 2 (C15).
+- **Request-page rules** (faculty see JMS items, students GYM-S, and the office-staff item list) moved into the database and Settings in Phase 2.
 - **Rate limit:** 5 requests per hour per student number or contact number. Change it in `settings`.
-- **Realtime** for the new Inbox (`supply_requests`) is added in Phase 2 with the screen.
+- **Realtime** for the new Inbox (`supply_requests`) was added in Phase 2.
 - **Free tier:** no extensions or background jobs. It's 7 small tables, a few triggers, and functions that run only when called.
 
 ## How to apply (after review)
