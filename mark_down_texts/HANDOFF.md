@@ -25,10 +25,10 @@ A full integrity assessment was done before adding new features. **No applicatio
 
 | Item | State |
 |---|---|
-| Assessment and roadmap doc | Done; **not committed** |
-| This handoff doc | Done; **not committed** |
-| Code changes | None |
-| Phase 0 | **Blocked:** the Supabase project is unreachable (see below) |
+| Assessment and roadmap doc | Done; committed |
+| This handoff doc | Done; committed |
+| Code changes | Phase 0 only: the Inbox quantity edit and Undo now go through `adjust_request_quantity` with no client fallback |
+| Phase 0 | **Prepared, not applied (2026-11-30).** Migrations in `supabase/migrations/`, tested locally; see [PHASE_0_SECURITY_FIXES.md](PHASE_0_SECURITY_FIXES.md). The Supabase project is reachable again. |
 | Phase 1 design | Settled, all blocking decisions made. Can be written as migrations on a branch before the DB is back. |
 | Branch `checkpoint/power-outage-backfill-prechange` | Unmerged. **Do not merge as it is** (assessment section 8). |
 

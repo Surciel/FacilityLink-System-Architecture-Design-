@@ -385,13 +385,16 @@ export function InboxPage() {
       return;
     }
     const num = Number(val);
-    if (Number.isNaN(num) || num <= 0) {
+    if (!Number.isInteger(num) || num <= 0) {
       toast.error("Enter a valid quantity");
       return;
     }
     setIsSavingQty((s) => ({ ...s, [pkid]: true }));
     try {
-      // Attempt a transactional server-side RPC first (recommended). If RPC isn't available, fall back to client-side logic.
+      // adjust_request_quantity changes the quantity and, for approved
+      // requests, moves stock by the difference in one transaction. It only
+      // runs for admins. There is no client-side fallback any more: the old
+      // fallback ran after a failed RPC and applied the change a second time.
       const { data: rpcData, error: rpcErr } = await supabase.rpc(
         "adjust_request_quantity",
         {
@@ -399,94 +402,25 @@ export function InboxPage() {
           p_new_qty: num,
         },
       );
+      if (rpcErr) throw rpcErr;
 
-      if (!rpcErr && rpcData) {
-        // rpcData may be an array of rows; check success
-        const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-        if (!row || row.success === true || row["success"] === true) {
-          const existing = groupedRequests
-            .flatMap((g) => g.items)
-            .find((it) => it.pkid === pkid) as Request | undefined;
-          if (existing && originalQtys[pkid] === undefined) {
-            setOriginalQtys((o) => ({ ...o, [pkid]: existing.quantity_requested }));
-          }
-
-          setGroupedRequests((prev) =>
-            prev.map((group) => ({
-              ...group,
-              items: group.items.map((it) =>
-                it.pkid === pkid ? { ...it, quantity_requested: num } : it,
-              ),
-            })),
-          );
-
-          toast.success("Quantity updated");
-          return;
-        }
-        // If RPC returned non-success, fall through to client-side fallback
+      const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+      if (!row || row.success !== true) {
+        toast.error(
+          row?.message === "insufficient stock"
+            ? "Insufficient stock to increase approved quantity"
+            : `Could not update quantity: ${row?.message ?? "no response"}`,
+        );
+        return;
       }
 
-      // RPC not available or failed -> fallback to client-side delta update (existing behavior)
       const existing = groupedRequests
         .flatMap((g) => g.items)
         .find((it) => it.pkid === pkid) as Request | undefined;
-      if (!existing) throw new Error("Request not found");
-      if (originalQtys[pkid] === undefined) {
+      if (existing && originalQtys[pkid] === undefined) {
         setOriginalQtys((o) => ({ ...o, [pkid]: existing.quantity_requested }));
       }
 
-      // If the request is already approved, apply only the delta to inventory
-      if (existing.status === "approved") {
-        const delta = num - existing.quantity_requested;
-        if (delta !== 0) {
-          // fetch inventory row
-          const { data: invRow, error: invErr } = await supabase
-            .from("inventory")
-            .select("remaining_stock")
-            .eq("item_no", existing.item_no)
-            .single();
-
-          if (invErr || !invRow) {
-            throw invErr || new Error("Inventory item not found");
-          }
-
-          const currentStock = Number(invRow.remaining_stock) || 0;
-
-          if (delta > 0) {
-            // need to subtract additional units
-            if (currentStock < delta) {
-              toast.error("Insufficient stock to increase approved quantity");
-              setIsSavingQty((s) => ({ ...s, [pkid]: false }));
-              return;
-            }
-
-            const { error: updErr } = await supabase
-              .from("inventory")
-              .update({ remaining_stock: currentStock - delta })
-              .eq("item_no", existing.item_no);
-
-            if (updErr) throw updErr;
-          } else if (delta < 0) {
-            // return units to inventory
-            const { error: updErr } = await supabase
-              .from("inventory")
-              .update({ remaining_stock: currentStock + Math.abs(delta) })
-              .eq("item_no", existing.item_no);
-
-            if (updErr) throw updErr;
-          }
-        }
-      }
-
-      // finally update the request quantity
-      const { error } = await supabase
-        .from("requests")
-        .update({ quantity_requested: num })
-        .eq("pkid", pkid);
-
-      if (error) throw error;
-
-      // update local state
       setGroupedRequests((prev) =>
         prev.map((group) => ({
           ...group,
@@ -516,11 +450,26 @@ export function InboxPage() {
     if (orig === undefined) return;
     setIsSavingQty((s) => ({ ...s, [pkid]: true }));
     try {
-      const { error } = await supabase
-        .from("requests")
-        .update({ quantity_requested: orig })
-        .eq("pkid", pkid);
+      // Go through the same server function as an edit, so an approved
+      // request's stock is moved back too (a plain update left it wrong).
+      const { data: rpcData, error } = await supabase.rpc(
+        "adjust_request_quantity",
+        {
+          p_pkid: pkid,
+          p_new_qty: orig,
+        },
+      );
       if (error) throw error;
+
+      const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+      if (!row || row.success !== true) {
+        toast.error(
+          row?.message === "insufficient stock"
+            ? "Not enough stock to undo this change"
+            : `Could not revert quantity: ${row?.message ?? "no response"}`,
+        );
+        return;
+      }
 
       setGroupedRequests((prev) =>
         prev.map((group) => ({
