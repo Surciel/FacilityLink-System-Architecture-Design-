@@ -79,5 +79,8 @@ check "GYMS-- items keep code and type, no facility" \
 check "ref numbers use the original year and are unique" \
   "select bool_and(ref_no like 'FL-2026-%') and count(distinct ref_no) = count(*) from public.supply_requests"
 
+check "cutover time stored for past requests" \
+  "select exists (select 1 from public.settings where key = 'cutover_at')"
+
 expect_fail "refuses to run twice" "already run" -f "$ROOT/supabase/cutover/phase1_cutover_2_migrate.sql"
 echo "PASS cutover edge cases"

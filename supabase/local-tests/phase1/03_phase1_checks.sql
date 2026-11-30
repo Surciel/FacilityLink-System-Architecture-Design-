@@ -393,6 +393,95 @@ begin
 end $$;
 
 -- =====================================================================
+-- G2. Record past request (outage backfill)
+-- =====================================================================
+do $$
+declare
+  v_cut   timestamptz := (select (value #>> '{}')::timestamptz from public.settings where key = 'cutover_at');
+  v_id uuid; v_ref text; v_ded boolean; v_on int; v_line uuid; n int;
+  v_items jsonb := jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', 5));
+begin
+  if v_cut is null then raise exception 'FAIL cutover did not store cutover_at'; end if;
+  -- pretend the count happened a day ago, so "after the count" can be in the past
+  v_cut := now() - interval '1 day';
+  update public.settings set value = to_jsonb(v_cut) where key = 'cutover_at';
+
+  perform pg_temp.as_user();
+  begin perform public.record_past_request(v_cut, 'Power outage', 'A', 'faculty', v_items, p_contact_no => '1');
+    raise exception 'FAIL non-admin recorded a past request';
+  exception when insufficient_privilege then null; end;
+
+  perform pg_temp.as_admin();
+  select on_hand into v_on from public.items where item_code = 'JMS134';
+
+  -- dated before the cutover count: history only
+  select request_id, ref_no, stock_deducted into v_id, v_ref, v_ded
+  from public.record_past_request(v_cut - interval '3 days', 'Power outage', 'Old Outage', 'faculty', v_items, p_contact_no => '+63 917 111 0001');
+  if v_ded or (select on_hand from public.items where item_code = 'JMS134') <> v_on then
+    raise exception 'FAIL pre-cutover backfill moved stock';
+  end if;
+  if exists (select 1 from public.stock_movements s join public.request_items ri on ri.id = s.request_item_id where ri.request_id = v_id) then
+    raise exception 'FAIL pre-cutover backfill wrote ledger rows';
+  end if;
+  if (select status || is_backfill::text || backfill_reason from public.supply_requests where id = v_id) <> 'issuedtruePower outage'
+     or (select entered_by from public.supply_requests where id = v_id) <> '1b887311-7bf8-4d95-b493-06f08715bf68'
+     or (select requested_at from public.supply_requests where id = v_id) <> v_cut - interval '3 days'
+     or (select qty_approved from public.request_items where request_id = v_id) <> 5 then
+    raise exception 'FAIL pre-cutover backfill record';
+  end if;
+  raise notice 'PASS past request dated before the count: recorded as issued, no stock change';
+
+  -- dated after the count: deducts now, dated on the original day
+  select request_id, stock_deducted into v_id, v_ded
+  from public.record_past_request(v_cut + interval '1 second', 'Power outage', 'New Outage', 'faculty', v_items, p_contact_no => '+63 917 111 0002');
+  if not v_ded or (select on_hand from public.items where item_code = 'JMS134') <> v_on - 5 then
+    raise exception 'FAIL post-cutover backfill did not deduct';
+  end if;
+  if (select s.occurred_at from public.stock_movements s join public.request_items ri on ri.id = s.request_item_id
+      where ri.request_id = v_id and s.kind = 'ISSUE') <> v_cut + interval '1 second' then
+    raise exception 'FAIL ISSUE row not dated on the original day';
+  end if;
+  raise notice 'PASS past request dated after the count: deducts stock, ISSUE dated on the original day';
+
+  -- borrowables: before the count -> closed loan; after -> open loan
+  select request_id into v_id from public.record_past_request(v_cut - interval '1 day', 'Power outage', 'Loan Before', 'student',
+    jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('GYM-S-014'), 'qty', 2)), p_student_no => '2026-55555');
+  select count(*) into n from public.open_loans where request_id = v_id;
+  if n <> 0 then raise exception 'FAIL pre-cutover past loan is open'; end if;
+  perform public.record_delivery(pg_temp.item('GYM-S-014'), 4);
+  select request_id into v_id from public.record_past_request(v_cut + interval '1 second', 'Power outage', 'Loan After', 'student',
+    jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('GYM-S-014'), 'qty', 2)), p_student_no => '2026-55556');
+  select request_item_id into v_line from public.open_loans where request_id = v_id;
+  if v_line is null then raise exception 'FAIL post-cutover past loan not open'; end if;
+  perform public.record_return(v_line, 2);
+  if (select on_hand from public.items where item_code = 'GYM-S-014') <> 4 then raise exception 'FAIL past loan return'; end if;
+  raise notice 'PASS past borrowables: closed before the count, open loan after it';
+
+  -- refusals
+  select on_hand into v_on from public.items where item_code = 'JMS134';
+  begin perform public.record_past_request(v_cut + interval '1 second', 'Power outage', 'Too Many', 'faculty',
+          jsonb_build_array(jsonb_build_object('item_id', pg_temp.item('JMS134'), 'qty', v_on + 1)), p_contact_no => '3');
+    raise exception 'FAIL past request beyond stock accepted';
+  exception when check_violation then null; end;
+  if exists (select 1 from public.supply_requests where requester_name = 'Too Many') then raise exception 'FAIL refused request was saved'; end if;
+  begin perform public.record_past_request(v_cut, ' ', 'A', 'faculty', v_items, p_contact_no => '3');
+    raise exception 'FAIL no reason accepted';
+  exception when invalid_parameter_value then null; end;
+  begin perform public.record_past_request(now() + interval '1 hour', 'x', 'A', 'faculty', v_items, p_contact_no => '3');
+    raise exception 'FAIL future date accepted';
+  exception when invalid_parameter_value then null; end;
+  perform set_config('role', 'postgres', true);
+  delete from public.settings where key = 'cutover_at';
+  perform pg_temp.as_admin();
+  begin perform public.record_past_request(v_cut, 'x', 'A', 'faculty', v_items, p_contact_no => '3');
+    raise exception 'FAIL accepted before cutover';
+  exception when object_not_in_prerequisite_state then null; end;
+  perform set_config('role', 'postgres', true);
+  insert into public.settings (key, value) values ('cutover_at', to_jsonb(v_cut));
+  raise notice 'PASS past request refusals (stock, reason, future date, before cutover)';
+end $$;
+
+-- =====================================================================
 -- H. Invariants
 -- =====================================================================
 do $$ begin

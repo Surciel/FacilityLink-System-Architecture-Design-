@@ -20,6 +20,7 @@ drop function if exists public.adjust_stock(uuid, integer, text);
 drop function if exists public.set_stock_count(uuid, integer, text);
 drop function if exists public.archive_item(uuid);
 drop function if exists public.restore_item(uuid);
+drop function if exists public.record_past_request(timestamptz, text, text, text, jsonb, text, text, text, text);
 
 -- triggers go with their tables
 drop table if exists public.loan_returns;

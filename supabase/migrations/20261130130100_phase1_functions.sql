@@ -12,8 +12,7 @@
 -- Not here on purpose:
 --   * close_month / monthly_closing: how borrowable loans count on SSMI
 --     and RIS is still open (D6), so it waits for Phase 3.
---   * "Record past request" (backfill, C16): needs a decision on how a
---     past issue interacts with the cutover count; Phase 2.
+--   (record_past_request, the outage backfill, is at the end of this file.)
 
 -- ---------------------------------------------------------------------
 -- helpers (not exposed through the API)
@@ -589,6 +588,149 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------
+-- record_past_request: "Record past request" for outages (C16)
+--
+-- During an outage GSO hands items over and writes them down on paper.
+-- When the system is back, the admin types each one in here. It is saved
+-- directly as issued, dated when it really happened.
+--
+-- Stock:
+--   * dated AT or AFTER the cutover count (settings.cutover_at): the items
+--     physically left after the count, so stock is deducted now with ISSUE
+--     rows dated on the original date.
+--   * dated BEFORE the cutover count: the count already reflects it, so it
+--     is recorded as history only (no stock change; a borrowable is
+--     recorded as a closed loan).
+-- Refused before the cutover has run (there is no count to compare with).
+--
+-- p_items: [{"item_id": "<uuid>", "qty": 2, "due_back": "2026-12-15"}, ...]
+-- ---------------------------------------------------------------------
+create function public.record_past_request(
+  p_requested_at   timestamptz,
+  p_reason         text,
+  p_requester_name text,
+  p_requester_type text,
+  p_items          jsonb,
+  p_student_no     text default null,
+  p_contact_no     text default null,
+  p_college        text default null,
+  p_department     text default null
+)
+returns table (request_id uuid, ref_no text, stock_deducted boolean)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_cutover   timestamptz;
+  v_deduct    boolean;
+  v_facility  uuid;
+  v_count     integer;
+  v_request   public.supply_requests%rowtype;
+  bad         record;
+begin
+  perform app_private.require_admin();
+
+  v_cutover := (app_private.setting('cutover_at') #>> '{}')::timestamptz;
+  if v_cutover is null then
+    raise exception 'The cutover has not run yet, so past requests can''t be recorded.' using errcode = '55000';
+  end if;
+  if p_requested_at is null then
+    raise exception 'Enter the date the items were handed over.' using errcode = '22023';
+  end if;
+  if p_requested_at > now() then
+    raise exception 'The date can''t be in the future.' using errcode = '22023';
+  end if;
+  if app_private.nonblank(p_reason) is null then
+    raise exception 'A reason is required (for example, power outage).' using errcode = '22023';
+  end if;
+  if app_private.nonblank(p_requester_name) is null then
+    raise exception 'Enter the requester''s name.' using errcode = '22023';
+  end if;
+  if p_requester_type is null or p_requester_type not in ('student', 'faculty') then
+    raise exception 'Requester type must be student or faculty.' using errcode = '22023';
+  end if;
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'Add at least one item.' using errcode = '22023';
+  end if;
+
+  if to_regclass('pg_temp.past_lines') is null then
+    create temp table past_lines (item_id uuid, qty integer, due_back date) on commit drop;
+  end if;
+  truncate pg_temp.past_lines;
+  begin
+    insert into pg_temp.past_lines
+    select (e ->> 'item_id')::uuid, (e ->> 'qty')::integer, (app_private.nonblank(e ->> 'due_back'))::date
+    from jsonb_array_elements(p_items) e;
+  exception when invalid_text_representation or numeric_value_out_of_range
+                 or invalid_datetime_format or datetime_field_overflow then
+    raise exception 'Each item needs a valid item_id, a whole-number qty and a valid due_back date.' using errcode = '22023';
+  end;
+  if exists (select 1 from pg_temp.past_lines where item_id is null or qty is null or qty <= 0) then
+    raise exception 'Each item needs an item and a quantity of at least 1.' using errcode = '22023';
+  end if;
+  if (select count(*) from pg_temp.past_lines) <> (select count(distinct item_id) from pg_temp.past_lines) then
+    raise exception 'The same item is listed twice. Combine them into one line.' using errcode = '22023';
+  end if;
+  select count(*) into v_count from pg_temp.past_lines l join public.items i on i.id = l.item_id;
+  if v_count <> (select count(*) from pg_temp.past_lines) then
+    raise exception 'One of the items was not found.' using errcode = '22023';
+  end if;
+  if (select count(distinct i.facility_id) from pg_temp.past_lines l join public.items i on i.id = l.item_id) > 1 then
+    raise exception 'All items in one request must come from the same section.' using errcode = '22023';
+  end if;
+  select i.facility_id into v_facility from pg_temp.past_lines l join public.items i on i.id = l.item_id limit 1;
+
+  v_deduct := p_requested_at >= v_cutover;
+
+  if v_deduct then
+    -- lock the items in a fixed order, then check stock
+    perform 1 from public.items i where i.id in (select item_id from pg_temp.past_lines) order by i.id for update;
+    select i.item_code, i.on_hand, l.qty into bad
+    from pg_temp.past_lines l join public.items i on i.id = l.item_id
+    where l.qty > i.on_hand
+    order by i.item_code limit 1;
+    if found then
+      raise exception 'The system shows only % of % on hand, but % went out. Record the missing delivery or a stock count first.',
+        bad.on_hand, bad.item_code, bad.qty using errcode = '23514';
+    end if;
+  end if;
+
+  insert into public.supply_requests
+    (ref_no, requester_name, requester_type, student_no, contact_no, college, department,
+     facility_id, status, reviewed_by, reviewed_at, requested_at,
+     is_backfill, backfill_reason, entered_by)
+  values
+    ('FL-' || to_char(p_requested_at at time zone 'Asia/Manila', 'YYYY') || '-'
+       || lpad(nextval('public.supply_request_ref_seq')::text, 6, '0'),
+     btrim(p_requester_name), p_requester_type, app_private.nonblank(p_student_no),
+     app_private.nonblank(p_contact_no), app_private.nonblank(p_college), app_private.nonblank(p_department),
+     v_facility, 'issued', (select auth.uid()), p_requested_at, p_requested_at,
+     true, btrim(p_reason), (select auth.uid()))
+  returning * into v_request;
+
+  insert into public.request_items
+    (request_id, item_id, qty_requested, qty_approved, due_back, loan_closed_at, loan_closed_note)
+  select v_request.id, l.item_id, l.qty, l.qty, l.due_back,
+         case when not v_deduct and i.item_type = 'borrowable' then now() end,
+         case when not v_deduct and i.item_type = 'borrowable'
+              then 'Recorded after the fact; dated before the cutover count, which already settled its stock.' end
+  from pg_temp.past_lines l join public.items i on i.id = l.item_id;
+
+  if v_deduct then
+    insert into public.stock_movements (item_id, qty_change, kind, request_item_id, reason, occurred_at, performed_by)
+    select ri.item_id, -ri.qty_approved, 'ISSUE', ri.id, 'Recorded after the fact: ' || btrim(p_reason),
+           p_requested_at, (select auth.uid())
+    from public.request_items ri
+    where ri.request_id = v_request.id
+    order by ri.item_id;
+  end if;
+
+  return query select v_request.id, v_request.ref_no, v_deduct;
+end;
+$$;
+
+-- ---------------------------------------------------------------------
 -- EXECUTE privileges (Supabase grants new functions to everyone by default)
 -- ---------------------------------------------------------------------
 revoke all on function
@@ -601,7 +743,8 @@ revoke all on function
   public.adjust_stock(uuid, integer, text),
   public.set_stock_count(uuid, integer, text),
   public.archive_item(uuid),
-  public.restore_item(uuid)
+  public.restore_item(uuid),
+  public.record_past_request(timestamptz, text, text, text, jsonb, text, text, text, text)
   from public, anon, authenticated;
 
 grant execute on function public.submit_request(text, text, jsonb, text, text, text, text)
@@ -616,5 +759,6 @@ grant execute on function
   public.adjust_stock(uuid, integer, text),
   public.set_stock_count(uuid, integer, text),
   public.archive_item(uuid),
-  public.restore_item(uuid)
+  public.restore_item(uuid),
+  public.record_past_request(timestamptz, text, text, text, jsonb, text, text, text, text)
   to authenticated, service_role;

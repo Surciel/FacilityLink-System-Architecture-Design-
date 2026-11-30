@@ -44,6 +44,7 @@ Phase 1 only **adds** objects. The old tables (`inventory`, `requests`, `deliver
 | `record_delivery` | admin | Adds stock. The date can be in the past, but not in the future. |
 | `adjust_stock`, `set_stock_count` | admin | Corrections, with a required reason. A count records the difference. |
 | `archive_item`, `restore_item` | admin | Hides an item from the request page and stops new issues of it. Its history stays. |
+| `record_past_request` | admin | "Record past request" for outages (C16): requests that were handed out and written down on paper. They're saved as issued, dated when they really happened, with a required reason, and they record who entered them. **Stock:** a request dated after the cutover count deducts stock (ISSUE rows on the original date), because the items physically left after the count. One dated before the count is history only, because the count already reflects it. Before the cutover has run, the function refuses. |
 
 Admins can still edit item details (code, description, unit, type, cost, thresholds) directly. They can't change `on_hand`, archive an item without the function, or delete an item. The request page (anon) can read only active items, and only the columns it needs (no cost).
 
@@ -61,6 +62,7 @@ Applying the two migrations early is safe, because they only add objects. **Run 
    - imports past deliveries and issues as ledger rows with their original dates.
    - adds one `OPENING` row per item so that `on_hand` equals the count. Past decreases were never recorded, so this row holds the difference. The ledger is exact from that moment.
    - closes borrowable loans issued before cutover, because the count already settles their stock.
+   - saves the cutover time (`settings.cutover_at`), which `record_past_request` uses to tell the two cases apart.
    - checks itself: on_hand equals the count and the ledger total for every item, and the row counts match. If anything is off, it rolls back.
 
 Dry run on the live data, with counts set to the current system stock: 94 items, 1 request, 6 movements. JMS141 gets a −4 opening, because 4 were delivered but the system shows 0.
@@ -69,7 +71,7 @@ Dry run on the live data, with counts set to the current system stock: 94 items,
 
 On the local PostgreSQL copy (live schema, live data and Phase 0 applied), all checks passed:
 
-- **`03_phase1_checks.sql`, 11 groups.** The ledger can't be edited or deleted, even by the owner, and on_hand can't be set or go negative. Access was checked for the public page, a non-admin and the admin. Submit was checked for validation, rate limiting and not moving stock. Approve was checked for the one-step issue, a cut being recorded, `qty_requested` being kept, double approval, not enough stock leaving nothing changed, and the over-issue switch with a required reason. Also covered: reject and cancel; loans (issue, partial return, lost with a note, closed); deliveries, adjustments, counts, archive and restore, and renaming an item without losing its history. At the end, on_hand equals the ledger total for every item.
+- **`03_phase1_checks.sql`, 15 groups.** The ledger can't be edited or deleted, even by the owner, and on_hand can't be set or go negative. Access was checked for the public page, a non-admin and the admin. Submit was checked for validation, rate limiting and not moving stock. Approve was checked for the one-step issue, a cut being recorded, `qty_requested` being kept, double approval, not enough stock leaving nothing changed, and the over-issue switch with a required reason. Also covered: reject and cancel; loans (issue, partial return, lost with a note, closed); deliveries, adjustments, counts, archive and restore, and renaming an item without losing its history. Past requests: before the count they're history only; after it they deduct stock dated on the original day; borrowables become a closed loan or an open loan; and refusals cover too little stock, no reason, a future date, and before cutover. At the end, on_hand equals the ledger total for every item.
 - **`04_concurrency.sh`.** Two admin sessions at the same time. When both approve the same request, exactly one succeeds with one ISSUE row. When two requests compete for the last 6 units, exactly one succeeds and the other stays pending. If the row lock were ever missed, the `on_hand >= 0` check would still stop an overdraw.
 - **`05_cutover_edge_cases.sh`.** It refuses to run with missing counts, a half-approved group, or a second time. It handles a mixed approved and rejected group, a pending group, a request with no group, a pre-cutover loan, a negative opening, the GYMS-- items, and reference numbers.
 - **Phase 0 checks still pass** with Phase 1 applied.
@@ -84,7 +86,7 @@ To run them: set up the Phase 0 test database (see [PHASE_0_SECURITY_FIXES.md](P
 - **D6 (loans on SSMI/RIS) is still open, so `close_month` and `monthly_closing` are not built.** The ledger records everything a report will need: issues and returns are separate rows tied to the loan line. Phase 3 can count loans any way GSO decides without changing the ledger.
 - **GYMS-- items:** left as they are (see above). Once GSO answers, assigning a facility or type is a one-line admin edit.
 - **What does JMS stand for?** The facility's name is a placeholder ("JMS"); rename it in `facilities`.
-- **Backfill ("Record past request", C16) is not built.** If a past issue is entered after the physical count, it would deduct stock a second time. Phase 2 should decide whether a backfill records history only (no stock change) or also deducts.
+- **Past requests (outage backfill)** follow your rule: a past request deducts stock unless it's dated before the cutover count. One limit: if a *later* stock count (`set_stock_count`) already included an outage, enter that outage before the count. Otherwise it's deducted twice. The admin form is Phase 2.
 - **Rules still kept in the request page, not the database:** faculty see JMS items and students see GYM-S items, and the office-staff item list. Both move into Settings in Phase 2 (C15).
 - **Rate limit:** 5 requests per hour per student number or contact number. Change it in `settings`.
 - **Realtime** for the new Inbox (`supply_requests`) is added in Phase 2 with the screen.

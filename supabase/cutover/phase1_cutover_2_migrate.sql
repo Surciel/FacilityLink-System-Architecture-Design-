@@ -216,6 +216,11 @@ select o.item_id, o.opening, 'OPENING',
        now()
 from cutover_opening o where o.opening < 0;
 
+-- Remember when the count happened. record_past_request uses it: outage
+-- requests dated before this are already in the count (history only),
+-- later ones deduct stock.
+insert into public.settings (key, value) values ('cutover_at', to_jsonb(now()));
+
 -- Verify ---------------------------------------------------------------
 do $$
 declare
