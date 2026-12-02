@@ -102,6 +102,12 @@ Local PostgreSQL **17.6** (the live version) on Windows, with the same Supabase 
 - **`04_close_concurrency.sh`:** closing a month while a delivery dated in it is being saved, both ways round: a delivery in progress is waited for and included; one that arrives during the close is refused. With the lock removed, the close's self-check refuses the mismatch instead.
 - **Phase 0, 1 and 2 checks still pass** with Phase 3 applied, as do the Phase 1 concurrency and the 15 cutover edge cases. One Phase 0 check called the snapshot function, which Phase 3 drops on purpose; it now runs only while the function exists.
 - **Rollback:** `phase3_rollback.sql` returns a full schema dump identical to the Phase 2 state (ignoring Windows line endings in the older working-tree files) and identical settings.
+- **Run like Supabase (2026-12-03).** A second local cluster mirrors Supabase's roles: superuser `supabase_admin`, and a **non-superuser `postgres`** that owns everything. As `postgres`, everything above was re-run:
+  - the baseline and data load, all Phase 0–3 migrations and the cutover;
+  - the Phase 0, 1, 2 and 3 checks, the two race tests, and the 15 cutover edge cases;
+  - the Phase 3 rollback, which gave an exact schema and settings match with Phase 2.
+
+  All passed.
 - **Type check** (`npx tsc -p tsconfig.json`, strict, now including Analytics and the report code) and a **production build**.
 - **Browser, in Edge:**
   - The 30 Phase 2 checks all pass against the new build.

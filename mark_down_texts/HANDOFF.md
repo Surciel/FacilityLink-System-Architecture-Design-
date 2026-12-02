@@ -68,6 +68,10 @@ A full integrity assessment came first, then Phases 0–3 of its roadmap: securi
 
 ## Next steps
 
+**Plan (agreed 2026-12-03):** apply Phases 0–3 to the current project (`ajpbjgyjxwjvcgczxczz`) and test there. Treat it as staging from then on: everything written after its cutover is test data. Create a new project for production once everything is final; its cutover copies from the old tables, which testing doesn't touch.
+
+**Backup taken first (2026-12-03):** `../backups/2026-12-03_before-phase0-3/`, next to the repo and deliberately not in git. It holds the full data, verified against live with checksums, plus the schema, a README and restore steps.
+
 1. **Review Phases 0–3**, then apply them in order. Each phase doc has a "How to apply" section and checks to run afterwards.
    - **Phase 0** also works with the old app and closes the security holes that are open live today (anyone with the public key can change stock).
    - It could go in ahead of the rest.
