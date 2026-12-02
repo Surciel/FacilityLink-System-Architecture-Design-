@@ -1,5 +1,6 @@
 // End-to-end run of the Phase 2 screens against the local emulator + Postgres copy.
-const { chromium } = require("playwright");
+// playwright, or playwright-core with an installed browser (BROWSER_CHANNEL=msedge / chrome)
+const { chromium } = (() => { try { return require("playwright"); } catch { return require("playwright-core"); } })();
 const { Client } = require("pg");
 const assert = require("assert");
 
@@ -7,7 +8,7 @@ const APP = "http://localhost:4173";
 const SHOTS = __dirname + "/shots";
 require("fs").mkdirSync(SHOTS, { recursive: true });
 
-const db = new Client({ host: "/tmp", port: 54329, user: "postgres", database: process.env.DB || "fle2e" });
+const db = new Client({ host: process.env.PGHOST || "/tmp", port: +(process.env.PGPORT || 54329), user: "postgres", database: process.env.DB || "fle2e" });
 const q1 = async (sql, args = []) => (await db.query(sql, args)).rows[0];
 const onHand = async (code) => (await q1("select on_hand from items where item_code = $1", [code])).on_hand;
 
@@ -32,7 +33,7 @@ async function step(name, fn) {
 
 (async () => {
   await db.connect();
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.BROWSER_CHANNEL ? { channel: process.env.BROWSER_CHANNEL } : {});
   const ctx = await browser.newContext({ viewport: { width: 1366, height: 900 } });
   ctx.setDefaultTimeout(10000);
   const page = await ctx.newPage();

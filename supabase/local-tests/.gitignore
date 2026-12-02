@@ -1,0 +1,3 @@
+# Output of the e2e runs (screenshots, downloaded PDFs, emulator log)
+**/e2e/shots/
+**/e2e/emu.log

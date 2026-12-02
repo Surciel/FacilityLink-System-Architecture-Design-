@@ -9,7 +9,7 @@ const { Pool } = require("pg");
 
 const DB = process.env.DB || "fle2e";
 const PORT = +(process.env.PORT || 54400);
-const pool = new Pool({ host: "/tmp", port: 54329, user: "postgres", database: DB, max: 8 });
+const pool = new Pool({ host: process.env.PGHOST || "/tmp", port: +(process.env.PGPORT || 54329), user: "postgres", database: DB, max: 8 });
 
 const USERS = {
   "admin@test.local": { id: "1b887311-7bf8-4d95-b493-06f08715bf68", password: "admin-pass" },

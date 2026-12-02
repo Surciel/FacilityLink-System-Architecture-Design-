@@ -136,6 +136,13 @@ export interface Dashboard {
   recent: SupplyRequest[];
 }
 
+/** Who signs the printed reports (Phase 3). Names are printed as typed. */
+export interface Signatory { name: string; designation: string }
+export type SignatoryKey =
+  | "prepared_by" | "noted_by" | "posted_by"                                        // SSMI
+  | "ris_requested_by" | "ris_approved_by" | "ris_issued_by" | "ris_received_by";  // RIS
+export type Signatories = Record<SignatoryKey, Signatory>;
+
 export interface Settings {
   allow_over_issue: boolean;
   max_requests_per_hour: number;
@@ -144,6 +151,7 @@ export interface Settings {
   full_access_departments: string[];
   facility_by_requester_type?: Record<string, string>;
   cutover_at?: string;
+  signatories?: Signatories;
   [key: string]: unknown;
 }
 
@@ -152,7 +160,94 @@ export type EditableSetting =
   | "max_requests_per_hour"
   | "colleges"
   | "offices"
-  | "full_access_departments";
+  | "full_access_departments"
+  | "signatories";
+
+// ---------------------------------------------------------------------------
+// Reports (Phase 3). Shapes match the admin_report_* / admin_* analytics
+// functions in 20261203120000_phase3_reports.sql.
+// ---------------------------------------------------------------------------
+/** "ALL" or a facility code. */
+export type ReportFacility = "ALL" | "JMS" | "GYM-S";
+
+export interface ReportPeriod {
+  period: string;            // first day of the month, YYYY-MM-DD
+  status: "open" | "closed";
+  is_current: boolean;
+  closed_at: string | null;
+  reopened_at: string | null;
+  reopen_reason: string | null;
+  can_close: boolean;
+  can_reopen: boolean;
+}
+export interface ReportPeriods { cutover_at: string | null; periods: ReportPeriod[] }
+
+export interface MonthRow {
+  item_id: string;
+  item_code: string;
+  description: string;
+  unit_name: string | null;
+  item_type: ItemType;
+  facility_code: string | null;
+  unit_cost: number | null;
+  opening: number;
+  deliveries: number;
+  issued_w1: number;
+  issued_w2: number;
+  issued_w3: number;
+  issued_w4: number;
+  issued_total: number;
+  returned: number;
+  adjustments: number;
+  closing: number;
+}
+export interface MonthReport {
+  period: string;
+  facility: ReportFacility;
+  is_closed: boolean;
+  closed_at: string | null;
+  is_cutover_month: boolean;
+  rows: MonthRow[];
+}
+
+export interface RisLine {
+  item_code: string;
+  description: string;
+  unit_name: string | null;
+  item_type: ItemType;
+  requester_name: string;
+  qty_requested: number;
+  qty_issued: number;
+}
+export interface RisReport { from: string; to: string; facility: ReportFacility; lines: RisLine[] }
+
+export interface AnalyticsSummary { requests_this_week: number; items_out_of_stock: number; cutover_at: string | null }
+export interface IssueTrendPoint { period: string; consumables: number; borrowables: number; before_cutover: boolean; is_current: boolean }
+export interface TopRequested { item_id: string; item_code: string; description: string; item_type: ItemType; this_month: number; last_month: number }
+export interface VelocityRow {
+  item_id: string; item_code: string; description: string; item_type: ItemType;
+  two_months_ago: number; last_month: number; this_month: number;
+}
+export interface DepartmentActivity {
+  period: string;
+  rows: { name: string; requester_type: RequesterType; requests: number; qty_requested: number }[];
+}
+export interface ConsumableUsage {
+  item_id: string; item_code: string; description: string; unit_name: string | null;
+  on_hand: number; issued: number; weekly_rate: number; weeks_left: number | null;
+}
+export interface BorrowableUsage {
+  item_id: string; item_code: string; description: string; unit_name: string | null;
+  on_hand: number; qty_out: number; owned: number; issued: number; utilization: number;
+}
+export interface Consumption { days: number; consumables: ConsumableUsage[]; borrowables: BorrowableUsage[] }
+export interface ProcurementRow {
+  item_id: string; item_code: string; description: string; unit_name: string | null;
+  item_type: ItemType; facility_code: string | null;
+  on_hand: number; critical_stock: number | null; stock_threshold: number | null;
+  is_critical: boolean; weekly_rate: number; weeks_left: number | null; unmet: number;
+}
+export interface ProcurementSummary { days: number; rows: ProcurementRow[] }
 
 export interface ApproveLine {
   request_item_id: string;
@@ -206,7 +301,7 @@ export class ApiError extends Error {
 function friendly(err: { message?: string; code?: string } | null): ApiError {
   const code = err?.code;
   if (code === "42501") return new ApiError("You don't have permission to do that. Please sign in again.", code);
-  if (code === "PGRST202") return new ApiError("The database is missing a function this page needs. Has the Phase 2 migration been applied?", code);
+  if (code === "PGRST202") return new ApiError("The database is missing a function this page needs. Have the latest migrations (Phases 0-3) been applied?", code);
   if (!err?.message || /fetch|network/i.test(err.message)) {
     return new ApiError("Can't reach the server. Check the connection and try again.", code);
   }
@@ -383,12 +478,62 @@ export const api = {
 
   updateSetting: (key: EditableSetting, value: unknown) =>
     rpc<void>("admin_update_setting", { p_key: key, p_value: value }),
+
+  // -------------------------------------------------------------------------
+  // Admin: reports and analytics (Phase 3)
+  // -------------------------------------------------------------------------
+  listReportPeriods: () => rpc<ReportPeriods>("admin_list_report_periods"),
+
+  /** One month per item: stored figures if closed, live otherwise. `period` is YYYY-MM-01. */
+  reportMonth: (period: string, facility: ReportFacility) =>
+    rpc<MonthReport>("admin_report_month", { p_period: period, p_facility: facility }),
+
+  /** RIS lines for an inclusive date range (Manila days, YYYY-MM-DD). */
+  reportRis: (from: string, to: string, facility: ReportFacility) =>
+    rpc<RisReport>("admin_report_ris", { p_from: from, p_to: to, p_facility: facility }),
+
+  closeMonth: (period: string) =>
+    rpc<{ period: string; items: number; issued_total: number; deliveries: number }>("close_month", { p_period: period }),
+
+  reopenMonth: (period: string, reason: string) =>
+    rpc<void>("reopen_month", { p_period: period, p_reason: reason }),
+
+  analyticsSummary: () => rpc<AnalyticsSummary>("admin_analytics_summary"),
+  issueTrend: (months: number) => rpc<IssueTrendPoint[]>("admin_issue_trend", { p_months: months }),
+  topRequested: () => rpc<TopRequested[]>("admin_top_requested"),
+  itemVelocity: () => rpc<VelocityRow[]>("admin_item_velocity"),
+  departmentActivity: (period: string | null = null) =>
+    rpc<DepartmentActivity>("admin_department_activity", { p_period: period }),
+  consumption: (days = 30) => rpc<Consumption>("admin_consumption", { p_days: days }),
+  procurementSummary: (days = 30) => rpc<ProcurementSummary>("admin_procurement_summary", { p_days: days }),
 };
 
 // ---------------------------------------------------------------------------
 // Formatting helpers shared by the screens
 // ---------------------------------------------------------------------------
-const MANILA = "Asia/Manila";
+export const MANILA = "Asia/Manila";
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+                "August", "September", "October", "November", "December"];
+
+/** "2026-11-01" -> "November 2026" (no time zone shift). */
+export function monthLabel(period: string): string {
+  const [y, m] = period.split("-").map(Number);
+  return `${MONTHS[m - 1]} ${y}`;
+}
+
+/** Plain-date arithmetic on YYYY-MM-DD strings, with no time zone involved. */
+export function addDays(date: string, days: number): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d + days));
+  return t.toISOString().slice(0, 10);
+}
+
+/** Last day of the month that `period` (YYYY-MM-..) is in, as YYYY-MM-DD. */
+export function monthEnd(period: string): string {
+  const [y, m] = period.split("-").map(Number);
+  return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+}
 
 export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return "";

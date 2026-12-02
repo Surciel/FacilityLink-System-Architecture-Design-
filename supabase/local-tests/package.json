@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "Local test harness scripts (CommonJS). The app's package.json sets \"type\": \"module\"; this keeps the e2e scripts runnable from inside the repo.",
+  "type": "commonjs"
+}

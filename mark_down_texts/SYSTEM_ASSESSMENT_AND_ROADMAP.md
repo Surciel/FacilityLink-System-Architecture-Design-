@@ -467,7 +467,9 @@ No new features until Phase 3 is done. Sizes are relative (S, M, L), not day est
 | D3 | Does GSO lend items that come back (borrowables)? | **Decided: yes.** Loans and returns are in Phase 1 (C6). |
 | D4 | Should requesters be able to check their request status? | **Decided: no.** Items are handed over right after approval. |
 | D5 | Which settings must the office be able to edit themselves? | **Proposed:** C15. RIS numbering stays as it is; the office list will be supplied later. |
-| D6 | How should borrowable loans appear on SSMI and RIS (counted as issued, listed separately, or left out)? | **Open.** Blocks Phase 3 only. |
+| D6 | How should borrowable loans appear on SSMI and RIS (counted as issued, listed separately, or left out)? | **Open.** No longer blocks anything: Phase 3 prints the status quo and the answer is one setting (`src/lib/reports/loanPolicy.ts`; see PHASE_3_REPORTS.md, "D6 gap"). |
+| D7 | Build the monthly close now or after D6? | **Decided (2026-12-02): now.** It stores raw per-item figures, which don't depend on D6. |
+| D8 | What happens to an entry dated inside a closed month? | **Decided (2026-12-02): refused.** An admin can reopen the latest closed month with a reason (kept), add the entry, and close it again. |
 
 ---
 

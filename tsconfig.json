@@ -1,7 +1,7 @@
 {
-  // Type-checks the screens rewritten in Phase 2 (and what they import).
-  // The older pages (AnalyticsPage, the shadcn ui kit) aren't strict-clean yet,
-  // so they aren't listed here. Run: npx tsc -p tsconfig.json
+  // Type-checks the screens rewritten in Phases 2 and 3 (and what they import).
+  // The unused shadcn ui kit isn't strict-clean, so it isn't listed here.
+  // Run: npx tsc -p tsconfig.json
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
@@ -31,6 +31,17 @@
     "src/app/pages/LoansPage.tsx",
     "src/app/pages/PastRequestPage.tsx",
     "src/app/pages/SettingsPage.tsx",
-    "src/app/pages/UserRequestPage.tsx"
+    "src/app/pages/UserRequestPage.tsx",
+    "src/types/ml-regression.d.ts",
+    "src/lib/reports/pdfCommon.ts",
+    "src/lib/reports/loanPolicy.ts",
+    "src/lib/reports/ris.ts",
+    "src/lib/reports/ssmi.ts",
+    "src/lib/reports/procurement.ts",
+    "src/app/pages/analytics/shared.tsx",
+    "src/app/pages/analytics/DemandSections.tsx",
+    "src/app/pages/analytics/StockSections.tsx",
+    "src/app/pages/analytics/ReportsPanel.tsx",
+    "src/app/pages/AnalyticsPage.tsx"
   ]
 }

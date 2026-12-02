@@ -82,8 +82,10 @@ begin
   begin perform public.adjust_request_quantity('bd3090c0-843a-4872-b626-a3dc6dcc7370', 1);
     raise exception 'FAIL anon called adjust_request_quantity';
   exception when insufficient_privilege then null; end;
-  begin perform public.capture_monthly_snapshot(); raise exception 'FAIL anon called capture_monthly_snapshot';
-  exception when insufficient_privilege then null; end;
+  if to_regprocedure('public.capture_monthly_snapshot()') is not null then  -- dropped in Phase 3
+    begin perform public.capture_monthly_snapshot(); raise exception 'FAIL anon called capture_monthly_snapshot';
+    exception when insufficient_privilege then null; end;
+  end if;
   begin perform public.is_admin(); raise exception 'FAIL anon called is_admin';
   exception when insufficient_privilege then null; end;
   raise notice 'PASS anon cannot call any of the functions (S1)';
@@ -134,8 +136,10 @@ begin
   begin perform public.adjust_request_quantity('bd3090c0-843a-4872-b626-a3dc6dcc7370', 1);
     raise exception 'FAIL non-admin called adjust_request_quantity';
   exception when insufficient_privilege then null; end;
-  begin perform public.capture_monthly_snapshot(); raise exception 'FAIL non-admin called capture_monthly_snapshot';
-  exception when insufficient_privilege then null; end;
+  if to_regprocedure('public.capture_monthly_snapshot()') is not null then  -- dropped in Phase 3
+    begin perform public.capture_monthly_snapshot(); raise exception 'FAIL non-admin called capture_monthly_snapshot';
+    exception when insufficient_privilege then null; end;
+  end if;
   raise notice 'PASS non-admin cannot call the RPCs';
 end $$;
 reset role;

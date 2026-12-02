@@ -2,7 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { ArrowDown, ArrowUp, Plus, Save, X } from "lucide-react";
 import { toast } from "sonner";
-import { api, errorMessage, formatDateTime, type EditableSetting, type Facility, type Settings } from "../../lib/api";
+import {
+  api, errorMessage, formatDateTime,
+  type EditableSetting, type Facility, type Settings, type SignatoryKey, type Signatories,
+} from "../../lib/api";
 import { btnPrimary, btnSecondary, Card, ErrorBox, Field, inputCls, Loading, PageHeader } from "../components/admin/ui";
 
 // Settings (C15): the rules the request page and the Inbox follow, kept in
@@ -46,7 +49,7 @@ export function SettingsPage() {
 
   return (
     <div className="max-w-3xl space-y-6">
-      <PageHeader title="Settings" subtitle="Rules the request page and the Inbox follow. Changes apply right away." />
+      <PageHeader title="Settings" subtitle="Rules the request page, the Inbox and the printed reports follow. Changes apply right away." />
 
       <Card className="p-5 space-y-4">
         <h2 className="font-semibold text-gray-900">Issuing</h2>
@@ -86,6 +89,10 @@ export function SettingsPage() {
         />
       </Card>
 
+      {settings.signatories && (
+        <SignatoriesSetting value={settings.signatories} onSave={(v) => save("signatories", v, "Signatories")} />
+      )}
+
       <Card className="p-5 space-y-2 text-sm">
         <h2 className="font-semibold text-gray-900 text-base">Fixed by the system</h2>
         {settings.facility_by_requester_type && (
@@ -100,6 +107,50 @@ export function SettingsPage() {
         </p>
       </Card>
     </div>
+  );
+}
+
+const SIGNATORY_ROLES: { key: SignatoryKey; form: string; role: string }[] = [
+  { key: "prepared_by", form: "SSMI", role: "Prepared by" },
+  { key: "noted_by", form: "SSMI", role: "Noted by" },
+  { key: "posted_by", form: "SSMI", role: "Posted in the SLC by" },
+  { key: "ris_requested_by", form: "RIS", role: "Requested by" },
+  { key: "ris_approved_by", form: "RIS", role: "Approved by" },
+  { key: "ris_issued_by", form: "RIS", role: "Issued by" },
+  { key: "ris_received_by", form: "RIS", role: "Received by" },
+];
+
+// Who signs the printed SSMI and RIS (Phase 3). Printed exactly as typed.
+function SignatoriesSetting({ value, onSave }: { value: Signatories; onSave: (v: Signatories) => Promise<boolean> }) {
+  const [draft, setDraft] = useState<Signatories>(value);
+  useEffect(() => setDraft(value), [value]);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(value);
+  const ok = SIGNATORY_ROLES.every((r) => draft[r.key].name.trim() !== "");
+  const set = (key: SignatoryKey, field: "name" | "designation", v: string) =>
+    setDraft((d) => ({ ...d, [key]: { ...d[key], [field]: v } }));
+  return (
+    <Card className="p-5 space-y-4">
+      <div data-testid="signatories">
+        <h2 className="font-semibold text-gray-900">Report signatories</h2>
+        <p className="text-sm text-gray-600">Names and titles printed on the SSMI and RIS. Update them when staff change.</p>
+        <div className="mt-4 space-y-3">
+          {SIGNATORY_ROLES.map((r) => (
+            <div key={r.key} className="grid sm:grid-cols-[10rem_1fr_1fr] gap-2 items-center">
+              <span className="text-sm text-gray-700"><span className="text-gray-400">{r.form}</span> {r.role}</span>
+              <input className={inputCls} value={draft[r.key].name} placeholder="Name (required)"
+                onChange={(e) => set(r.key, "name", e.target.value)} aria-label={`${r.form} ${r.role} name`} />
+              <input className={inputCls} value={draft[r.key].designation} placeholder="Designation"
+                onChange={(e) => set(r.key, "designation", e.target.value)} aria-label={`${r.form} ${r.role} designation`} />
+            </div>
+          ))}
+        </div>
+        <div className="flex justify-end mt-4">
+          <button className={btnPrimary} disabled={!dirty || !ok} onClick={() => onSave(draft)} data-testid="save-signatories">
+            <Save className="w-4 h-4" /> Save signatories
+          </button>
+        </div>
+      </div>
+    </Card>
   );
 }
 
